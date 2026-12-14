@@ -94,6 +94,8 @@ pub struct InstancedScenePlan {
     pub pack_slices: Vec<MeshPackSlice>,
     pub tlas_instances: Vec<TlasInstanceDesc>,
     pub gpu_instances: Vec<GpuInstance>,
+    /// Scene object index corresponding 1-to-1 with each TLAS/GPU instance when static coalescing is disabled.
+    pub instance_obj_indices: Vec<Option<usize>>,
     pub total_verts: usize,
     pub total_tris: usize,
     pub has_transmissive: bool,
@@ -274,6 +276,17 @@ pub fn plan_instanced_scene(
     include_hulls: bool,
     lod_level: u8,
 ) -> InstancedScenePlan {
+    plan_instanced_scene_opts(scene, include_hulls, lod_level, true)
+}
+
+/// Build the 2-level BLAS/TLAS instancing plan with optional static-object coalescing.
+/// Pass `coalesce_static = false` when object transforms will be updated dynamically via TLAS rebuilds.
+pub fn plan_instanced_scene_opts(
+    scene: &Scene,
+    include_hulls: bool,
+    lod_level: u8,
+    coalesce_static: bool,
+) -> InstancedScenePlan {
     let mat_cap = scene.materials.len().saturating_sub(1) as u32;
     let mat_is_alpha: Vec<bool> = scene
         .materials
@@ -380,7 +393,7 @@ pub fn plan_instanced_scene(
         obj_info.push((oi, inst_alpha, inst_trans, mask, has_normals, has_tangents));
         // Coalesce small/medium single-use static objects (`<= 50k` tris each); leave mega-meshes
         // as individual BLASes so the GPU BVH builder can construct them concurrently.
-        if can_pack_16 && mesh_ref_count[obj.mesh_idx] == 1 && mesh.indices.len() <= 50_000 {
+        if coalesce_static && can_pack_16 && mesh_ref_count[obj.mesh_idx] == 1 && mesh.indices.len() <= 50_000 {
             static_buckets.entry((mask, has_normals, has_tangents)).or_default().push(oi);
         }
     }
@@ -400,6 +413,7 @@ pub fn plan_instanced_scene(
     let mut pack_slices: Vec<MeshPackSlice> = Vec::new();
     let mut tlas_instances: Vec<TlasInstanceDesc> = Vec::with_capacity(visible_objs.len());
     let mut gpu_instances: Vec<GpuInstance> = Vec::with_capacity(visible_objs.len());
+    let mut instance_obj_indices: Vec<Option<usize>> = Vec::with_capacity(visible_objs.len());
     let mut total_verts = 0usize;
     let mut total_tris = 0usize;
     let mut any_alpha = false;
@@ -467,6 +481,7 @@ pub fn plan_instanced_scene(
             mask,
             opaque: !inst_alpha,
         });
+        instance_obj_indices.push(Some(oi));
         gpu_instances.push(GpuInstance {
             xform_r0: [m[0][0], m[1][0], m[2][0], m[3][0]],
             xform_r1: [m[0][1], m[1][1], m[2][1], m[3][1]],
@@ -540,6 +555,7 @@ pub fn plan_instanced_scene(
             mask,
             opaque: !inst_alpha,
         });
+        instance_obj_indices.push(None);
         gpu_instances.push(GpuInstance {
             xform_r0: [1.0, 0.0, 0.0, 0.0],
             xform_r1: [0.0, 1.0, 0.0, 0.0],
@@ -558,11 +574,166 @@ pub fn plan_instanced_scene(
         pack_slices,
         tlas_instances,
         gpu_instances,
+        instance_obj_indices,
         total_verts,
         total_tris,
         has_transmissive: any_trans,
         has_alpha_mask: any_alpha,
     }
+}
+
+/// Pack only `scene.lights` into GPU light descriptors for fast in-memory light updates.
+pub fn pack_lights_only(scene: &Scene) -> (Vec<GpuLight>, bool) {
+    let mut lights = Vec::with_capacity(scene.lights.len().max(1));
+    let mut has_area_lights = false;
+    let weights: Vec<f32> = scene
+        .lights
+        .iter()
+        .map(|l| {
+            let w = match l.kind {
+                LightKind::Sun { .. } => l.color.luminance() * l.power * 20.0,
+                _ => l.color.luminance() * l.power,
+            };
+            w.max(1e-4)
+        })
+        .collect();
+    let total_w: f32 = weights.iter().sum::<f32>().max(1e-5);
+    let mut cdf_acc = 0.0f32;
+    let n_lights = scene.lights.len();
+    for (li, l) in scene.lights.iter().enumerate() {
+        let prob = (weights[li] / total_w).max(1e-6);
+        cdf_acc += prob;
+        let cdf = if li + 1 == n_lights { 1.0 } else { cdf_acc.min(1.0) };
+        let cdf_info = [prob, cdf, weights[li], 0.0];
+        let rad = l.radiance();
+        let (id, scale) = l.angular_profile.map_or((-1.0, 0.0), |(id, scale)| (id as f32, scale));
+        let profile = [id, scale, u8::from(l.visible_camera) as f32, l.falloff_smooth];
+        let feather = l.feather.clamp(0.0, 0.98);
+        match l.kind {
+            LightKind::Sun { angular_diameter_rad } => lights.push(GpuLight {
+                profile,
+                pos_kind: [0.0, 0.0, 0.0, 0.0],
+                dir_power: [l.dir.x, l.dir.y, l.dir.z, l.power],
+                up_sx: [l.up.x, l.up.y, l.up.z, angular_diameter_rad],
+                color_sy: [l.color.x * l.power, l.color.y * l.power, l.color.z * l.power, 0.0],
+                extra: [angular_diameter_rad, 0.0, prob, 1.0],
+                cdf_info,
+                shape: [0.0, PI, 0.0, 0.0],
+            }),
+            LightKind::Point { radius } => lights.push(GpuLight {
+                profile,
+                pos_kind: [l.pos.x, l.pos.y, l.pos.z, 1.0],
+                dir_power: [0.0, 0.0, -1.0, l.power],
+                up_sx: [0.0, 0.0, 1.0, radius],
+                color_sy: [rad.x, rad.y, rad.z, 0.0],
+                extra: [0.0, radius, prob, 1.0],
+                cdf_info,
+                shape: [0.0, PI, 0.0, 0.0],
+            }),
+            LightKind::Spot { radius, outer_angle_rad, blend } => lights.push(GpuLight {
+                profile,
+                pos_kind: [l.pos.x, l.pos.y, l.pos.z, 2.0],
+                dir_power: [l.dir.x, l.dir.y, l.dir.z, l.power],
+                up_sx: [l.up.x, l.up.y, l.up.z, radius],
+                color_sy: [rad.x, rad.y, rad.z, outer_angle_rad],
+                extra: [blend, radius, prob, 1.0],
+                cdf_info,
+                shape: [0.0, PI, 0.0, 0.0],
+            }),
+            LightKind::AreaRect { size_x, size_y, spread_rad } => {
+                has_area_lights = true;
+                let (lr, lu, ln) = l.area_frame();
+                lights.push(GpuLight {
+                    profile,
+                    pos_kind: [l.pos.x, l.pos.y, l.pos.z, if l.mesh_emitter { 5.0 } else { 3.0 }],
+                    dir_power: [ln.x, ln.y, ln.z, l.power],
+                    up_sx: [lr.x, lr.y, lr.z, size_x],
+                    color_sy: [rad.x, rad.y, rad.z, size_y],
+                    extra: [lu.x, lu.y, lu.z, prob],
+                    cdf_info,
+                    shape: [feather, spread_rad, 0.0, 0.0],
+                });
+            }
+            LightKind::AreaDisk { radius, spread_rad } => {
+                has_area_lights = true;
+                let (lr, lu, ln) = l.area_frame();
+                lights.push(GpuLight {
+                    profile,
+                    pos_kind: [l.pos.x, l.pos.y, l.pos.z, 4.0],
+                    dir_power: [ln.x, ln.y, ln.z, l.power],
+                    up_sx: [lr.x, lr.y, lr.z, radius],
+                    color_sy: [rad.x, rad.y, rad.z, PI * radius * radius],
+                    extra: [lu.x, lu.y, lu.z, prob],
+                    cdf_info,
+                    shape: [feather, spread_rad, 0.0, 0.0],
+                });
+            }
+        }
+    }
+    if lights.is_empty() {
+        lights.push(GpuLight {
+            profile: [-1.0, 0.0, 0.0, 0.0],
+            pos_kind: [0.0; 4],
+            dir_power: [0.0; 4],
+            up_sx: [0.0; 4],
+            color_sy: [0.0; 4],
+            extra: [0.0; 4],
+            cdf_info: [0.0; 4],
+            shape: [0.0; 4],
+        });
+    }
+    (lights, has_area_lights)
+}
+
+/// Pack only environment header/pixels/CDFs for fast in-memory environment switching.
+pub fn pack_env_only(
+    scene: &Scene,
+    env: &BakedEnv,
+) -> (GpuEnvHeader, Vec<[f32; 4]>, Vec<f32>, Vec<f32>) {
+    let mut sh_l2 = [[0.0f32; 4]; 9];
+    for i in 0..9 {
+        sh_l2[i] = [env.sh_l2[i].x, env.sh_l2[i].y, env.sh_l2[i].z, 0.0];
+    }
+    let skip_env_nee = matches!(scene.env.preset, jolteon_ir::EnvPreset::Solid(_))
+        || env.pixels.iter().all(|p| p.luminance() <= 1e-5);
+    let env_tw = if skip_env_nee { 0.0f32 } else { env.total_weight };
+    let mip0_offset = env.pixels.len() as u32;
+    let (mip0_w, mip0_h) = env.spec_mips.first().map_or((0, 0), |m| (m.0 as u32, m.1 as u32));
+    let num_mips = env.spec_mips.len() as u32;
+    let total_mip_px: usize = env.spec_mips.iter().map(|m| m.2.len()).sum();
+    let mut env_pixels: Vec<[f32; 4]> = Vec::with_capacity(env.pixels.len() + total_mip_px);
+    for c in &env.pixels {
+        env_pixels.push([c.x, c.y, c.z, 0.0]);
+    }
+    for (_, _, mip_pix) in &env.spec_mips {
+        for c in mip_pix {
+            env_pixels.push([c.x, c.y, c.z, 0.0]);
+        }
+    }
+    let vol = scene.volume;
+    let vol_col = vol.clamped_color();
+    let env_header = GpuEnvHeader {
+        sh_l2,
+        dims: [
+            env.width as u32,
+            env.height as u32,
+            env_tw.to_bits(),
+            env.rotation_rad.to_bits(),
+        ],
+        mip_info: [mip0_offset, mip0_w, mip0_h, num_mips],
+        _pad: [env.bg_blur.to_bits(), env.bg_exposure_scale.to_bits(), 0, 0],
+        vol_sigma: [vol_col.x, vol_col.y, vol_col.z, vol.density.max(0.0)],
+        vol_params: [
+            vol.clamped_anisotropy(),
+            vol.effective_max_distance(),
+            vol.height_falloff.max(0.0),
+            vol.height_base,
+        ],
+        vol_emit: [vol.emission.x.max(0.0), vol.emission.y.max(0.0), vol.emission.z.max(0.0), 0.0],
+    };
+    let row_cdf = if env.row_cdf.is_empty() { vec![0.0] } else { env.row_cdf.clone() };
+    let cond_cdf = if env.cond_cdf.is_empty() { vec![0.0] } else { env.cond_cdf.clone() };
+    (env_header, env_pixels, row_cdf, cond_cdf)
 }
 
 /// Fill unique local-space (instanced) and baked world-space (coalesced static) `GpuVertex`,

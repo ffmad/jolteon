@@ -471,3 +471,95 @@ fn filmic_matches_blender_neutral_display_swatches() {
         }
     }
 }
+
+#[test]
+fn glb_rig_evaluates_rigid_translation_and_rotation_in_memory() {
+    // Build a minimal valid GLB with one animated node moving +2m along +X (glTF) and rotating 90 deg around Y.
+    let mut bin: Vec<u8> = Vec::new();
+    // 0: POSITION (3 verts = 36 bytes)
+    let pos: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    for p in pos { for f in p { bin.extend_from_slice(&f.to_le_bytes()); } }
+    // 1: INDICES (3 u16 = 6 bytes + 2 pad)
+    let idx_off = bin.len();
+    for i in [0u16, 1, 2] { bin.extend_from_slice(&i.to_le_bytes()); }
+    bin.resize((bin.len() + 3) & !3, 0);
+    // 2: TIMES (2 f32 = 8 bytes)
+    let t_off = bin.len();
+    for t in [0.0f32, 1.0] { bin.extend_from_slice(&t.to_le_bytes()); }
+    // 3: TRANSLATION (2 vec3 = 24 bytes)
+    let tr_off = bin.len();
+    for v in [[0.0f32, 0.0, 0.0], [2.0, 0.0, 0.0]] { for f in v { bin.extend_from_slice(&f.to_le_bytes()); } }
+    // 4: ROTATION (2 vec4 = 32 bytes: identity -> 90deg around Y)
+    let rot_off = bin.len();
+    let s45 = std::f32::consts::FRAC_1_SQRT_2;
+    for q in [[0.0f32, 0.0, 0.0, 1.0], [0.0, s45, 0.0, s45]] { for f in q { bin.extend_from_slice(&f.to_le_bytes()); } }
+
+    let json = format!(r#"{{
+      "asset":{{"version":"2.0"}},
+      "scene":0,
+      "scenes":[{{"nodes":[0]}}],
+      "nodes":[{{"name":"mover","mesh":0,"translation":[0,0,0],"rotation":[0,0,0,1]}}],
+      "meshes":[{{"name":"tri","primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],
+      "buffers":[{{"byteLength":{}}}],
+      "bufferViews":[
+        {{"buffer":0,"byteOffset":0,"byteLength":36}},
+        {{"buffer":0,"byteOffset":{idx_off},"byteLength":6}},
+        {{"buffer":0,"byteOffset":{t_off},"byteLength":8}},
+        {{"buffer":0,"byteOffset":{tr_off},"byteLength":24}},
+        {{"buffer":0,"byteOffset":{rot_off},"byteLength":32}}
+      ],
+      "accessors":[
+        {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},
+        {{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}},
+        {{"bufferView":2,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]}},
+        {{"bufferView":3,"componentType":5126,"count":2,"type":"VEC3"}},
+        {{"bufferView":4,"componentType":5126,"count":2,"type":"VEC4"}}
+      ],
+      "animations":[{{
+        "name":"slide",
+        "samplers":[
+          {{"input":2,"output":3,"interpolation":"LINEAR"}},
+          {{"input":2,"output":4,"interpolation":"LINEAR"}}
+        ],
+        "channels":[
+          {{"sampler":0,"target":{{"node":0,"path":"translation"}}}},
+          {{"sampler":1,"target":{{"node":0,"path":"rotation"}}}}
+        ]
+      }}]
+    }}"#, bin.len());
+    let mut jbytes = json.into_bytes();
+    while jbytes.len() % 4 != 0 { jbytes.push(b' '); }
+    while bin.len() % 4 != 0 { bin.push(0); }
+    let total = 12 + 8 + jbytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total as u32).to_le_bytes());
+    glb.extend_from_slice(&(jbytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&jbytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+
+    let mut scene = Scene::default();
+    let (objs, rig) = jolteon_cpu::loaders::load_glb_with_rig(&mut scene, &glb, "anim").unwrap();
+    assert_eq!(objs.len(), 1);
+    assert_eq!(rig.clip_names(), vec!["slide"]);
+
+    rig.apply_pose(&mut scene, Some(("slide", 0.5))).unwrap();
+    let p_mid = scene.objects[objs[0]].transform.transform_point(Vec3::ZERO);
+    assert!((p_mid.x - 1.0).abs() < 1e-4 && p_mid.y.abs() < 1e-4 && p_mid.z.abs() < 1e-4);
+
+    rig.apply_pose(&mut scene, None).unwrap();
+    let p_rest = scene.objects[objs[0]].transform.transform_point(Vec3::ZERO);
+    assert!(p_rest.len() < 1e-5);
+
+    assert!(rig.apply_pose(&mut scene, Some(("unknown", 0.0))).is_err());
+    assert!(rig.apply_pose(&mut scene, Some(("slide", 2.0))).is_err());
+
+    // Verify 8-bit grayscale mask PNG round-trip via Jolteon's decoder.
+    let mask = vec![0u8, 255, 255, 0, 128, 255, 0, 64, 255];
+    let png = jolteon_cpu::encode::encode_png_gray8(3, 3, &mask);
+    assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+}

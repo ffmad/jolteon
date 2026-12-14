@@ -2,6 +2,7 @@
 //! Works solo or piped with `forma` / `hullyeah` (`forma ... | jolteon render - --format glb`).
 //! Supports Layer 1 native `.blend` SDNA + Layer 2 `fnv1a`-cached `--eval-blender` bridge.
 
+mod batch_worker;
 mod eval_worker;
 
 use jolteon_cpu::encode::{encode_openexr, encode_png_rgba};
@@ -118,6 +119,10 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        "-V" | "--version" | "version" => {
+            println!("{}", batch_worker::VERSION_STAMP);
+            ExitCode::SUCCESS
+        }
         "spec" => {
             if args.iter().any(|a| a == "--gbnf") {
                 println!("{}", gbnf_grammar());
@@ -129,6 +134,7 @@ fn main() -> ExitCode {
         "render" => cmd_render(&args[1..]),
         "eval" => cmd_eval(&args[1..]),
         "eval-worker" => eval_worker::run(&args[1..]),
+        "batch-worker" => batch_worker::run(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         other => {
             eprintln!("ERR: unknown command '{other}'. Run `jolteon --help`.");

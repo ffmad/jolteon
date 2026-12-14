@@ -348,6 +348,42 @@ pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     png
 }
 
+/// Encode 8-bit grayscale image (e.g. subject foreground mask) to PNG bytes.
+pub fn encode_png_gray8(width: u32, height: u32, gray: &[u8]) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut filtered = Vec::with_capacity((w + 1) * h);
+    let mut prev_row = vec![0u8; w];
+    for y in 0..h {
+        let row = &gray[y * w..(y + 1) * w];
+        filtered.push(4); // Filter type 4: Paeth
+        for x in 0..w {
+            let a = if x >= 1 { row[x - 1] } else { 0 };
+            let b = prev_row[x];
+            let c = if x >= 1 { prev_row[x - 1] } else { 0 };
+            filtered.push(row[x].wrapping_sub(paeth(a, b, c)));
+        }
+        prev_row.copy_from_slice(row);
+    }
+
+    let compressed = zlib_compress_fast(&filtered);
+    let mut png = Vec::with_capacity(compressed.len() + 64);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(0); // Grayscale
+    ihdr.push(0); // deflate
+    ihdr.push(0); // filter
+    ihdr.push(0); // non-interlaced
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &compressed);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Pure-Rust PNG Decoder + RFC 1951 Inflate (for Forma/Hullyeah .glb textures!)
 // ─────────────────────────────────────────────────────────────────────────────

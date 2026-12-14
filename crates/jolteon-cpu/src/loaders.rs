@@ -378,6 +378,16 @@ impl<'a> BinSource<'a> {
 /// byte ranges so a 70 MB `.glb` never sits in RAM simultaneously with decoded meshes & BVH4!
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn load_glb_file(scene: &mut Scene, path: &std::path::Path, alias: &str) -> Result<Vec<usize>, String> {
+    load_glb_file_with_rig(scene, path, alias).map(|(objs, _)| objs)
+}
+
+/// Stream a `.glb` directly from disk and return both created scene objects and its rigid animation rig.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_glb_file_with_rig(
+    scene: &mut Scene,
+    path: &std::path::Path,
+    alias: &str,
+) -> Result<(Vec<usize>, GlbRig), String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).map_err(|e| format!("open '{}': {e}", path.display()))?;
     let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -428,10 +438,19 @@ pub(crate) fn load_glb_file(scene: &mut Scene, path: &std::path::Path, alias: &s
     let src = BinSource::GlbFile { file: f, bin_off, bin_len };
     #[cfg(not(unix))]
     let src = BinSource::GlbFile { file: std::sync::Mutex::new(f), bin_off, bin_len };
-    load_gltf_core(scene, &root, &src, path.parent(), Some(path), alias)
+    load_gltf_core_with_rig(scene, &root, &src, path.parent(), Some(path), alias)
 }
 
 pub fn load_glb(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usize>, String> {
+    load_glb_with_rig(scene, bytes, alias).map(|(objs, _)| objs)
+}
+
+/// Parse an in-memory `.glb` and return both created scene objects and its rigid animation rig.
+pub fn load_glb_with_rig(
+    scene: &mut Scene,
+    bytes: &[u8],
+    alias: &str,
+) -> Result<(Vec<usize>, GlbRig), String> {
     if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
         return Err("glb: invalid magic header".into());
     }
@@ -457,7 +476,252 @@ pub fn load_glb(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usiz
         .map_err(|_| "glb: invalid utf8 JSON")?;
     let root = parse_json(json_str)?;
     let slices = [bin_slice];
-    load_gltf_core(scene, &root, &BinSource::Slices(&slices), None, None, alias)
+    load_gltf_core_with_rig(scene, &root, &BinSource::Slices(&slices), None, None, alias)
+}
+
+/// Rigid glTF node hierarchy and animation clips for zero-copy in-memory pose evaluation.
+#[derive(Clone, Debug, Default)]
+pub struct GlbRig {
+    nodes: Vec<GlbRigNode>,
+    roots: Vec<usize>,
+    clips: Vec<GlbClip>,
+}
+
+#[derive(Clone, Debug)]
+struct GlbRigNode {
+    rest_matrix: Option<Mat4>,
+    rest_t: Vec3,
+    rest_r: [f32; 4],
+    rest_s: Vec3,
+    children: Vec<usize>,
+    scene_objs: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlbClip {
+    pub name: String,
+    pub duration_s: f32,
+    tracks: Vec<GlbTrack>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlbTrackPath {
+    Translation,
+    Rotation,
+    Scale,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlbInterp {
+    Step,
+    Linear,
+    CubicSpline,
+}
+
+#[derive(Clone, Debug)]
+struct GlbTrack {
+    node: usize,
+    path: GlbTrackPath,
+    interp: GlbInterp,
+    times: Vec<f32>,
+    values: Vec<[f32; 4]>,
+}
+
+fn quat_norm(q: [f32; 4]) -> [f32; 4] {
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if len > 1e-12 {
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+fn quat_slerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let a = quat_norm(a);
+    let mut b = quat_norm(b);
+    let mut dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if dot < 0.0 {
+        dot = -dot;
+        b = [-b[0], -b[1], -b[2], -b[3]];
+    }
+    if dot > 0.9995 {
+        return quat_norm([
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+            a[3] + (b[3] - a[3]) * t,
+        ]);
+    }
+    let theta = dot.clamp(-1.0, 1.0).acos();
+    let sin_t = theta.sin();
+    let w0 = ((1.0 - t) * theta).sin() / sin_t;
+    let w1 = (t * theta).sin() / sin_t;
+    quat_norm([
+        a[0] * w0 + b[0] * w1,
+        a[1] * w0 + b[1] * w1,
+        a[2] * w0 + b[2] * w1,
+        a[3] * w0 + b[3] * w1,
+    ])
+}
+
+impl GlbTrack {
+    fn sample(&self, seconds: f32) -> [f32; 4] {
+        let n = self.times.len();
+        if n == 0 {
+            return match self.path {
+                GlbTrackPath::Translation => [0.0, 0.0, 0.0, 0.0],
+                GlbTrackPath::Rotation => [0.0, 0.0, 0.0, 1.0],
+                GlbTrackPath::Scale => [1.0, 1.0, 1.0, 0.0],
+            };
+        }
+        let val_at = |i: usize| -> [f32; 4] {
+            match self.interp {
+                GlbInterp::CubicSpline => self.values[i * 3 + 1],
+                _ => self.values[i],
+            }
+        };
+        if seconds <= self.times[0] || n == 1 {
+            let v = val_at(0);
+            return if self.path == GlbTrackPath::Rotation { quat_norm(v) } else { v };
+        }
+        if seconds >= self.times[n - 1] {
+            let v = val_at(n - 1);
+            return if self.path == GlbTrackPath::Rotation { quat_norm(v) } else { v };
+        }
+        let idx = self.times.partition_point(|&t| t <= seconds).saturating_sub(1).min(n - 2);
+        let t0 = self.times[idx];
+        let t1 = self.times[idx + 1];
+        let dt = t1 - t0;
+        if dt <= 1e-12 || self.interp == GlbInterp::Step {
+            let v = val_at(idx);
+            return if self.path == GlbTrackPath::Rotation { quat_norm(v) } else { v };
+        }
+        let s = ((seconds - t0) / dt).clamp(0.0, 1.0);
+        match self.interp {
+            GlbInterp::Step => unreachable!(),
+            GlbInterp::Linear => {
+                let a = self.values[idx];
+                let b = self.values[idx + 1];
+                if self.path == GlbTrackPath::Rotation {
+                    quat_slerp(a, b, s)
+                } else {
+                    [
+                        a[0] + (b[0] - a[0]) * s,
+                        a[1] + (b[1] - a[1]) * s,
+                        a[2] + (b[2] - a[2]) * s,
+                        a[3] + (b[3] - a[3]) * s,
+                    ]
+                }
+            }
+            GlbInterp::CubicSpline => {
+                let v0 = self.values[idx * 3 + 1];
+                let out0 = self.values[idx * 3 + 2];
+                let in1 = self.values[(idx + 1) * 3];
+                let v1 = self.values[(idx + 1) * 3 + 1];
+                let s2 = s * s;
+                let s3 = s2 * s;
+                let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+                let h10 = s3 - 2.0 * s2 + s;
+                let h01 = -2.0 * s3 + 3.0 * s2;
+                let h11 = s3 - s2;
+                let out = [
+                    h00 * v0[0] + h10 * dt * out0[0] + h01 * v1[0] + h11 * dt * in1[0],
+                    h00 * v0[1] + h10 * dt * out0[1] + h01 * v1[1] + h11 * dt * in1[1],
+                    h00 * v0[2] + h10 * dt * out0[2] + h01 * v1[2] + h11 * dt * in1[2],
+                    h00 * v0[3] + h10 * dt * out0[3] + h01 * v1[3] + h11 * dt * in1[3],
+                ];
+                if self.path == GlbTrackPath::Rotation { quat_norm(out) } else { out }
+            }
+        }
+    }
+}
+
+impl GlbRig {
+    pub fn clip_names(&self) -> Vec<&str> {
+        self.clips.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    /// Evaluate rigid node transforms for rest pose (`None`) or a named clip timestamp and
+    /// update the bound `SceneObject` transforms in memory without re-importing the GLB.
+    pub fn apply_pose(&self, scene: &mut Scene, pose: Option<(&str, f64)>) -> Result<(), String> {
+        if self.nodes.is_empty() {
+            if let Some((name, _)) = pose {
+                return Err(format!("unknown clip '{name}' (scene has no nodes)"));
+            }
+            return Ok(());
+        }
+        let mut t_arr: Vec<Vec3> = self.nodes.iter().map(|n| n.rest_t).collect();
+        let mut r_arr: Vec<[f32; 4]> = self.nodes.iter().map(|n| n.rest_r).collect();
+        let mut s_arr: Vec<Vec3> = self.nodes.iter().map(|n| n.rest_s).collect();
+        let use_matrix: Vec<bool> = self.nodes.iter().map(|n| n.rest_matrix.is_some()).collect();
+
+        if let Some((clip_name, seconds)) = pose {
+            let clip = self
+                .clips
+                .iter()
+                .find(|c| c.name == clip_name)
+                .ok_or_else(|| format!("unknown clip '{clip_name}'"))?;
+            if !seconds.is_finite() || seconds < 0.0 || seconds > clip.duration_s as f64 + 1e-6 {
+                return Err(format!(
+                    "pose time {seconds}s outside clip '{clip_name}' duration {}s",
+                    clip.duration_s
+                ));
+            }
+            let ts = seconds as f32;
+            for tr in &clip.tracks {
+                if tr.node >= self.nodes.len() {
+                    continue;
+                }
+                if use_matrix[tr.node] {
+                    return Err(format!("animated node {} uses matrix instead of TRS", tr.node));
+                }
+                let v = tr.sample(ts);
+                match tr.path {
+                    GlbTrackPath::Translation => t_arr[tr.node] = Vec3::new(v[0], v[1], v[2]),
+                    GlbTrackPath::Rotation => r_arr[tr.node] = v,
+                    GlbTrackPath::Scale => s_arr[tr.node] = Vec3::new(v[0], v[1], v[2]),
+                }
+            }
+        }
+
+        let locals: Vec<Mat4> = (0..self.nodes.len())
+            .map(|i| {
+                if use_matrix[i] {
+                    self.nodes[i].rest_matrix.unwrap_or(Mat4::IDENTITY)
+                } else {
+                    Mat4::from_translation(t_arr[i]) * Mat4::from_quat(r_arr[i]) * Mat4::from_scale(s_arr[i])
+                }
+            })
+            .collect();
+
+        fn propagate(
+            ni: usize,
+            parent_m: Mat4,
+            nodes: &[GlbRigNode],
+            locals: &[Mat4],
+            scene: &mut Scene,
+        ) {
+            let world_m = parent_m * locals[ni];
+            for &oi in &nodes[ni].scene_objs {
+                if let Some(obj) = scene.objects.get_mut(oi) {
+                    obj.set_transform(world_m);
+                }
+            }
+            for &ci in &nodes[ni].children {
+                if ci < nodes.len() {
+                    propagate(ci, world_m, nodes, locals, scene);
+                }
+            }
+        }
+
+        let yup_to_zup = Mat4::yup_to_zup();
+        for &root_i in &self.roots {
+            if root_i < self.nodes.len() {
+                propagate(root_i, yup_to_zup, &self.nodes, &locals, scene);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn load_gltf_core<'a>(
@@ -468,6 +732,17 @@ fn load_gltf_core<'a>(
     source_file: Option<&std::path::Path>,
     alias: &str,
 ) -> Result<Vec<usize>, String> {
+    load_gltf_core_with_rig(scene, root, bin_src, base_dir, source_file, alias).map(|(objs, _)| objs)
+}
+
+fn load_gltf_core_with_rig<'a>(
+    scene: &mut Scene,
+    root: &JVal,
+    bin_src: &BinSource<'a>,
+    base_dir: Option<&std::path::Path>,
+    source_file: Option<&std::path::Path>,
+    alias: &str,
+) -> Result<(Vec<usize>, GlbRig), String> {
     #[cfg(target_arch = "wasm32")]
     let _ = source_file;
     let buffer_views = root.get("bufferViews").and_then(|v| v.as_arr()).unwrap_or(&[]);
@@ -1181,6 +1456,7 @@ fn load_gltf_core<'a>(
     }
 
     let mut created_objs = Vec::new();
+    let mut node_objs: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     let yup_to_zup = Mat4::yup_to_zup();
 
     #[allow(clippy::too_many_arguments)]
@@ -1194,6 +1470,7 @@ fn load_gltf_core<'a>(
         alias: &str,
         scene: &mut Scene,
         out_objs: &mut Vec<usize>,
+        node_objs: &mut [Vec<usize>],
     ) {
         let Some(node) = nodes.get(ni) else { return };
         let local_m = parse_gltf_node_matrix(node);
@@ -1217,7 +1494,9 @@ fn load_gltf_core<'a>(
                 obj.is_collision_hull = is_collision_hull_name(&obj_name) || is_collision_hull_name(mname);
                 obj.lod_level = detect_lod_level(&obj_name).max(detect_lod_level(mname));
                 obj.is_hero = !obj.is_collision_hull && obj.lod_level == 0;
-                out_objs.push(scene.add_object(obj));
+                let oi = scene.add_object(obj);
+                out_objs.push(oi);
+                node_objs[ni].push(oi);
             }
         }
 
@@ -1294,11 +1573,12 @@ fn load_gltf_core<'a>(
 
         for ch in node.get("children").and_then(|v| v.as_arr()).unwrap_or(&[]) {
             if let Some(ci) = ch.as_usize() {
-                visit_node(ci, world_m, nodes, mesh_ids, cameras_j, khr_lights, alias, scene, out_objs);
+                visit_node(ci, world_m, nodes, mesh_ids, cameras_j, khr_lights, alias, scene, out_objs, node_objs);
             }
         }
     }
 
+    let mut rig_roots = Vec::new();
     if nodes.is_empty() {
         for (mi, &(s_mesh, ref mname)) in mesh_scene_ids.iter().enumerate() {
             let name = if !mname.is_empty() { mname.clone() } else if mi == 0 { alias.to_string() } else { format!("{alias}_{mi}") };
@@ -1312,7 +1592,8 @@ fn load_gltf_core<'a>(
     } else {
         for ni in 0..nodes.len() {
             if !has_parent[ni] {
-                visit_node(ni, yup_to_zup, nodes, &mesh_scene_ids, cameras_j, khr_lights, alias, scene, &mut created_objs);
+                rig_roots.push(ni);
+                visit_node(ni, yup_to_zup, nodes, &mesh_scene_ids, cameras_j, khr_lights, alias, scene, &mut created_objs, &mut node_objs);
             }
         }
     }
@@ -1380,7 +1661,113 @@ fn load_gltf_core<'a>(
         }
     }
 
-    Ok(created_objs)
+    // 6. Build rigid animation rig (node TRS + animation clips) for in-memory pose evaluation.
+    let rig_nodes: Vec<GlbRigNode> = nodes
+        .iter()
+        .enumerate()
+        .map(|(ni, node)| {
+            let rest_matrix = node.get("matrix").and_then(|v| v.as_arr()).and_then(|m| {
+                if m.len() != 16 {
+                    return None;
+                }
+                let mut cols = [[0.0f32; 4]; 4];
+                for c in 0..4 {
+                    for r in 0..4 {
+                        cols[c][r] = m[c * 4 + r].as_f32().unwrap_or(if c == r { 1.0 } else { 0.0 });
+                    }
+                }
+                Some(Mat4 { cols })
+            });
+            let rest_t = node.get("translation").and_then(|v| v.as_vec3()).map(Vec3::from_array).unwrap_or(Vec3::ZERO);
+            let rest_r = node.get("rotation").and_then(|v| v.as_arr()).and_then(|a| {
+                if a.len() == 4 { Some([a[0].as_f32()?, a[1].as_f32()?, a[2].as_f32()?, a[3].as_f32()?]) } else { None }
+            }).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let rest_s = node.get("scale").and_then(|v| v.as_vec3()).map(Vec3::from_array).unwrap_or(Vec3::ONE);
+            let children = node
+                .get("children")
+                .and_then(|v| v.as_arr())
+                .map(|arr| arr.iter().filter_map(JVal::as_usize).collect())
+                .unwrap_or_default();
+            GlbRigNode {
+                rest_matrix,
+                rest_t,
+                rest_r,
+                rest_s,
+                children,
+                scene_objs: std::mem::take(&mut node_objs[ni]),
+            }
+        })
+        .collect();
+
+    let mut rig_clips = Vec::new();
+    for (ai, anim) in root.get("animations").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().enumerate() {
+        let cname = anim
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("clip_{ai}"));
+        let samplers = anim.get("samplers").and_then(|v| v.as_arr()).unwrap_or(&[]);
+        let channels = anim.get("channels").and_then(|v| v.as_arr()).unwrap_or(&[]);
+        let mut tracks = Vec::new();
+        let mut duration_s = 0.0f32;
+        for ch in channels {
+            let Some(target) = ch.get("target") else { continue };
+            let Some(node) = target.get("node").and_then(JVal::as_usize) else { continue };
+            let path = match target.get("path").and_then(JVal::as_str) {
+                Some("translation") => GlbTrackPath::Translation,
+                Some("rotation") => GlbTrackPath::Rotation,
+                Some("scale") => GlbTrackPath::Scale,
+                _ => continue,
+            };
+            let Some(si) = ch.get("sampler").and_then(JVal::as_usize) else { continue };
+            let Some(samp) = samplers.get(si) else { continue };
+            let Some(in_acc) = samp.get("input").and_then(JVal::as_usize) else { continue };
+            let Some(out_acc) = samp.get("output").and_then(JVal::as_usize) else { continue };
+            let interp = match samp.get("interpolation").and_then(JVal::as_str) {
+                Some("STEP") => GlbInterp::Step,
+                Some("CUBICSPLINE") => GlbInterp::CubicSpline,
+                _ => GlbInterp::Linear,
+            };
+            let Some((tb, tc, ts, t_ct)) = fetch_accessor_raw(in_acc, 4) else { continue };
+            if t_ct != 5126 || tc == 0 { continue; }
+            let read_f32 = |b: &[u8], o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            let mut times = Vec::with_capacity(tc);
+            for k in 0..tc {
+                let p = k * ts;
+                if p + 4 > tb.len() { break; }
+                let t = read_f32(&tb, p);
+                duration_s = duration_s.max(t);
+                times.push(t);
+            }
+            let comps = if path == GlbTrackPath::Rotation { 4usize } else { 3usize };
+            let Some((vb, vc, vs, v_ct)) = fetch_accessor_raw(out_acc, comps * 4) else { continue };
+            if v_ct != 5126 { continue; }
+            let expected = if interp == GlbInterp::CubicSpline { times.len() * 3 } else { times.len() };
+            if vc < expected { continue; }
+            let mut values = Vec::with_capacity(expected);
+            for k in 0..expected {
+                let p = k * vs;
+                if p + comps * 4 > vb.len() { break; }
+                let x = read_f32(&vb, p);
+                let y = read_f32(&vb, p + 4);
+                let z = read_f32(&vb, p + 8);
+                let w = if comps == 4 { read_f32(&vb, p + 12) } else { 0.0 };
+                values.push([x, y, z, w]);
+            }
+            if values.len() == expected {
+                tracks.push(GlbTrack { node, path, interp, times, values });
+            }
+        }
+        rig_clips.push(GlbClip { name: cname, duration_s, tracks });
+    }
+
+    let rig = GlbRig {
+        nodes: rig_nodes,
+        roots: rig_roots,
+        clips: rig_clips,
+    };
+
+    Ok((created_objs, rig))
 }
 
 fn parse_uv_transform(tt: &JVal) -> UvTransform {

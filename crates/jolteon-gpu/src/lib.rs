@@ -40,8 +40,9 @@ mod imp {
     #[cfg(not(target_os = "macos"))]
     use crate::upload::{pack_scene_non_geometry_only, PackedNonGeometryArrays};
     use crate::upload::{
-        build_frame_params, pack_unique_meshes_into, plan_instanced_scene, GpuFrameParams,
-        GpuNeuralParams, GpuPixelOut, GpuPostParams, GpuVertex,
+        build_frame_params, pack_env_only, pack_lights_only, pack_unique_meshes_into,
+        plan_instanced_scene_opts, GpuFrameParams, GpuInstance, GpuNeuralParams, GpuPixelOut,
+        GpuPostParams, GpuVertex, TlasInstanceDesc,
     };
     use jolteon_bvh::SceneBvh;
     use jolteon_cpu::env::BakedEnv;
@@ -310,6 +311,9 @@ mod imp {
         pub has_transmissive: bool,
         pub has_alpha_mask: bool,
         pub has_area_lights: bool,
+        tlas_instances: Vec<TlasInstanceDesc>,
+        instance_obj_indices: Vec<Option<usize>>,
+        gpu_instances_cpu: Vec<GpuInstance>,
     }
 
     impl GpuUploadedScene {
@@ -322,7 +326,30 @@ mod imp {
             include_hulls: bool,
             lod_level: u8,
         ) -> Result<Self, String> {
-            let plan = plan_instanced_scene(scene, include_hulls, lod_level);
+            Self::upload_scene_opts(ctx, scene, env, include_hulls, lod_level, true)
+        }
+
+        /// Upload geometry with per-object local BLASes (`coalesce_static = false`) so rigid node
+        /// transforms can be updated via sub-millisecond TLAS-only rebuilds without re-uploading meshes/textures.
+        pub fn upload_scene_dynamic(
+            ctx: &GpuContext,
+            scene: &Scene,
+            env: &BakedEnv,
+            include_hulls: bool,
+            lod_level: u8,
+        ) -> Result<Self, String> {
+            Self::upload_scene_opts(ctx, scene, env, include_hulls, lod_level, false)
+        }
+
+        fn upload_scene_opts(
+            ctx: &GpuContext,
+            scene: &Scene,
+            env: &BakedEnv,
+            include_hulls: bool,
+            lod_level: u8,
+            coalesce_static: bool,
+        ) -> Result<Self, String> {
+            let plan = plan_instanced_scene_opts(scene, include_hulls, lod_level, coalesce_static);
             if plan.total_tris == 0 || plan.total_verts == 0 || plan.tlas_instances.is_empty() {
                 return Err("GPU HW-BVH: empty scene geometry".into());
             }
@@ -436,6 +463,9 @@ mod imp {
                     has_transmissive,
                     has_alpha_mask,
                     has_area_lights,
+                    tlas_instances: plan.tlas_instances,
+                    instance_obj_indices: plan.instance_obj_indices,
+                    gpu_instances_cpu: plan.gpu_instances,
                 })
             }
 
@@ -462,7 +492,7 @@ mod imp {
                     plan.has_transmissive,
                     plan.has_alpha_mask,
                 );
-                Self::upload_non_geometry(
+                let mut uploaded = Self::upload_non_geometry(
                     ctx,
                     scene,
                     accel,
@@ -471,8 +501,54 @@ mod imp {
                     tri_mats,
                     instances,
                     packed,
-                )
+                )?;
+                uploaded.tlas_instances = plan.tlas_instances;
+                uploaded.instance_obj_indices = plan.instance_obj_indices;
+                uploaded.gpu_instances_cpu = plan.gpu_instances;
+                Ok(uploaded)
             }
+        }
+
+        /// Update resident rigid object transforms in-place and rebuild ONLY the TLAS,
+        /// reusing all BLASes, geometry buffers, materials, and textures.
+        #[cfg(target_os = "macos")]
+        pub fn update_transforms(&mut self, ctx: &GpuContext, scene: &Scene) -> Result<(), String> {
+            for (idx, obj_opt) in self.instance_obj_indices.iter().enumerate() {
+                let Some(oi) = *obj_opt else { continue };
+                let Some(obj) = scene.objects.get(oi) else { continue };
+                self.tlas_instances[idx].transform = obj.transform;
+                let m = obj.transform.cols;
+                let inv = obj.inv_transform.cols;
+                let gi = &mut self.gpu_instances_cpu[idx];
+                gi.xform_r0 = [m[0][0], m[1][0], m[2][0], m[3][0]];
+                gi.xform_r1 = [m[0][1], m[1][1], m[2][1], m[3][1]];
+                gi.xform_r2 = [m[0][2], m[1][2], m[2][2], m[3][2]];
+                gi.nrm_r0[0..3].copy_from_slice(&[inv[0][0], inv[0][1], inv[0][2]]);
+                gi.nrm_r1[0..3].copy_from_slice(&[inv[1][0], inv[1][1], inv[1][2]]);
+                gi.nrm_r2[0..3].copy_from_slice(&[inv[2][0], inv[2][1], inv[2][2]]);
+            }
+            let dst = self.instances.as_mut_slice::<GpuInstance>(self.gpu_instances_cpu.len());
+            dst.copy_from_slice(&self.gpu_instances_cpu);
+            ctx.device.rebuild_tlas(&ctx.queue, &mut self.accel, &self.tlas_instances)
+        }
+
+        /// Swap only the environment buffers on a resident scene (no geometry/texture re-upload).
+        pub fn update_env(&mut self, ctx: &GpuContext, scene: &Scene, env: &BakedEnv) -> Result<(), String> {
+            let (hdr, pix, row_cdf, cond_cdf) = pack_env_only(scene, env);
+            self.env_header = ctx.device.new_buffer_from_slice(&[hdr])?;
+            self.env_pixels = ctx.device.new_buffer_from_slice(&pix)?;
+            self.env_row_cdf = ctx.device.new_buffer_from_slice(&row_cdf)?;
+            self.env_cond_cdf = ctx.device.new_buffer_from_slice(&cond_cdf)?;
+            Ok(())
+        }
+
+        /// Swap only the light buffer on a resident scene (no geometry/texture re-upload).
+        pub fn update_lights(&mut self, ctx: &GpuContext, scene: &Scene) -> Result<(), String> {
+            let (lights, has_area) = pack_lights_only(scene);
+            self.lights = ctx.device.new_buffer_from_slice(&lights)?;
+            self.num_lights = scene.lights.len() as u32;
+            self.has_area_lights = has_area;
+            Ok(())
         }
 
         pub fn upload(
@@ -527,6 +603,9 @@ mod imp {
                 has_transmissive: packed.has_transmissive,
                 has_alpha_mask: packed.has_alpha_mask,
                 has_area_lights: packed.has_area_lights,
+                tlas_instances: Vec::new(),
+                instance_obj_indices: Vec::new(),
+                gpu_instances_cpu: Vec::new(),
             })
         }
     }
@@ -764,8 +843,6 @@ mod imp {
         scene: &Scene,
         cfg: &RenderConfig,
     ) -> Result<RenderOutput, String> {
-        let pixel_count = pixel_count(cfg.width, cfg.height)?;
-        let prof = std::env::var_os("JOLTEON_PROFILE").is_some();
         let t0 = Instant::now();
         let baked_env = BakedEnv::build(&scene.env);
         let t_env = t0.elapsed().as_secs_f64() * 1000.0;
@@ -778,6 +855,32 @@ mod imp {
             cfg.lod_level,
         )?;
         let t_upload = t_up0.elapsed().as_secs_f64() * 1000.0;
+        render_uploaded_scene_gpu_inner(ctx, &gpu_scene, scene, cfg, t0, t_env, t_upload)
+    }
+
+    /// Render a path-traced, fast, or realtime frame using an already-uploaded resident GPU scene
+    /// (zero geometry, texture, or BLAS re-upload).
+    pub fn render_uploaded_scene_gpu(
+        ctx: &GpuContext,
+        gpu_scene: &GpuUploadedScene,
+        scene: &Scene,
+        cfg: &RenderConfig,
+    ) -> Result<RenderOutput, String> {
+        let t0 = Instant::now();
+        render_uploaded_scene_gpu_inner(ctx, gpu_scene, scene, cfg, t0, 0.0, 0.0)
+    }
+
+    fn render_uploaded_scene_gpu_inner(
+        ctx: &GpuContext,
+        gpu_scene: &GpuUploadedScene,
+        scene: &Scene,
+        cfg: &RenderConfig,
+        t0: Instant,
+        t_env: f64,
+        t_upload: f64,
+    ) -> Result<RenderOutput, String> {
+        let pixel_count = pixel_count(cfg.width, cfg.height)?;
+        let prof = std::env::var_os("JOLTEON_PROFILE").is_some();
         let t_kern0 = Instant::now();
 
         let mut gpu_rr_applied = false;
@@ -1707,6 +1810,28 @@ mod imp {
             Err("No GPU backend for this operating system".into())
         }
 
+        pub fn upload_scene_dynamic(
+            _ctx: &GpuContext,
+            _scene: &Scene,
+            _env: &BakedEnv,
+            _include_hulls: bool,
+            _lod_level: u8,
+        ) -> Result<Self, String> {
+            Err("No GPU backend for this operating system".into())
+        }
+
+        pub fn update_transforms(&mut self, _ctx: &GpuContext, _scene: &Scene) -> Result<(), String> {
+            Err("No GPU backend for this operating system".into())
+        }
+
+        pub fn update_env(&mut self, _ctx: &GpuContext, _scene: &Scene, _env: &BakedEnv) -> Result<(), String> {
+            Err("No GPU backend for this operating system".into())
+        }
+
+        pub fn update_lights(&mut self, _ctx: &GpuContext, _scene: &Scene) -> Result<(), String> {
+            Err("No GPU backend for this operating system".into())
+        }
+
         pub fn upload(_ctx: &GpuContext, _scene: &Scene, _bvh: &SceneBvh, _env: &BakedEnv) -> Result<Self, String> {
             Err("No GPU backend for this operating system".into())
         }
@@ -1723,6 +1848,15 @@ mod imp {
         Err("No GPU backend for this operating system".into())
     }
 
+    pub fn render_uploaded_scene_gpu(
+        _ctx: &GpuContext,
+        _gpu_scene: &GpuUploadedScene,
+        _scene: &Scene,
+        _cfg: &RenderConfig,
+    ) -> Result<RenderOutput, String> {
+        Err("No GPU backend for this operating system".into())
+    }
+
     pub fn render_realtime_step_gpu(
         _ctx: &GpuContext,
         _gpu_scene: &GpuUploadedScene,
@@ -1735,7 +1869,8 @@ mod imp {
 }
 
 pub use imp::{
-    render_realtime_step_gpu, render_scene_gpu, GpuContext, GpuRealtimeSession, GpuUploadedScene, BACKEND_NAME,
+    render_realtime_step_gpu, render_scene_gpu, render_uploaded_scene_gpu, GpuContext,
+    GpuRealtimeSession, GpuUploadedScene, BACKEND_NAME,
 };
 
 #[cfg(test)]
@@ -2759,5 +2894,58 @@ mod tests {
             pt_shaft > 0.15 && pt_shaft > pt_shadowed * 2.0,
             "PT volumetric shaft ({pt_shaft:.3}) should shine clearly above shadowed fog ({pt_shadowed:.3})"
         );
+    }
+
+    #[test]
+    fn dynamic_tlas_transform_update_moves_rendered_subject() {
+        let Ok(ctx) = GpuContext::new() else { return };
+        let mut scene = Scene::default();
+        let mesh_idx = scene.add_mesh(jolteon_cpu::fixtures::make_box("cube", 0.4, 0.4, 0.4));
+        let mat_idx = scene.add_material(Material::preset("ceramic_white"));
+        let mut obj = jolteon_ir::SceneObject::new(0, "cube", mesh_idx);
+        obj.material_override = Some(mat_idx);
+        obj.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(-0.6, 0.0, 0.2)));
+        let oi = scene.add_object(obj);
+        scene.env.preset = jolteon_ir::EnvPreset::Studio3Point;
+        scene.camera.pos = Vec3::new(0.0, -3.0, 0.3);
+        scene.camera.target = Vec3::new(0.0, 0.0, 0.2);
+        scene.camera.fov_y_deg = 35.0;
+
+        let baked = jolteon_cpu::env::BakedEnv::build(&scene.env);
+        let mut gpu = GpuUploadedScene::upload_scene_dynamic(&ctx, &scene, &baked, false, 0).expect("upload dynamic");
+        let cfg = RenderConfig {
+            engine: RenderEngineKind::Fast,
+            width: 96,
+            height: 64,
+            transparent_bg: true,
+            ..RenderConfig::default()
+        };
+        let left = render_uploaded_scene_gpu(&ctx, &gpu, &scene, &cfg).expect("render left");
+        let left_centroid_x: f32 = {
+            let (mut sx, mut c) = (0.0f32, 0.0f32);
+            for y in 0..64 {
+                for x in 0..96 {
+                    if left.buffers.obj_id[y * 96 + x] != 0 { sx += x as f32; c += 1.0; }
+                }
+            }
+            assert!(c > 10.0);
+            sx / c
+        };
+
+        scene.objects[oi].set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(0.6, 0.0, 0.2)));
+        #[cfg(target_os = "macos")]
+        gpu.update_transforms(&ctx, &scene).expect("update tlas");
+        let right = render_uploaded_scene_gpu(&ctx, &gpu, &scene, &cfg).expect("render right");
+        let right_centroid_x: f32 = {
+            let (mut sx, mut c) = (0.0f32, 0.0f32);
+            for y in 0..64 {
+                for x in 0..96 {
+                    if right.buffers.obj_id[y * 96 + x] != 0 { sx += x as f32; c += 1.0; }
+                }
+            }
+            assert!(c > 10.0);
+            sx / c
+        };
+        assert!(right_centroid_x > left_centroid_x + 15.0, "TLAS update should shift centroid right: {left_centroid_x} -> {right_centroid_x}");
     }
 }

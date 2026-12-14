@@ -486,6 +486,115 @@ impl MetalDevice {
         }
     }
 
+    /// Rebuild ONLY the top-level acceleration structure (TLAS) over existing resident BLASes
+    /// after rigid instance transform updates. Reuses every BLAS without touching geometry buffers.
+    pub fn rebuild_tlas(
+        &self,
+        queue: &MetalCommandQueue,
+        accel: &mut MetalAccelerationStructure,
+        instances: &[TlasInstanceDesc],
+    ) -> Result<(), String> {
+        if instances.is_empty() || accel.blases.is_empty() {
+            return Err("Metal HW-BVH: cannot rebuild empty TLAS".into());
+        }
+        let _pool = AutoreleasePool::new();
+        unsafe {
+            let inst_cls = objc_getClass(c"MTLInstanceAccelerationStructureDescriptor".as_ptr());
+            let nsarray_cls = objc_getClass(c"NSArray".as_ptr());
+            if inst_cls.is_null() || nsarray_cls.is_null() {
+                return Err("Metal HW-BVH: TLAS descriptor classes unavailable".into());
+            }
+            let set_usize: extern "C" fn(Id, Sel, usize) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let get_sizes: extern "C" fn(Id, Sel, Id) -> MTLAccelerationStructureSizes =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let new_accel: extern "C" fn(Id, Sel, usize) -> Id =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let new_buf: extern "C" fn(Id, Sel, usize, usize) -> Id =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let build_fn: extern "C" fn(Id, Sel, Id, Id, Id, usize) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+
+            let metal_insts: Vec<MetalInstanceDescriptor> = instances
+                .iter()
+                .map(|inst| {
+                    let c = inst.transform.cols;
+                    let opts = 1u32 | if inst.opaque { 4u32 } else { 8u32 };
+                    MetalInstanceDescriptor {
+                        columns: [
+                            [c[0][0], c[0][1], c[0][2]],
+                            [c[1][0], c[1][1], c[1][2]],
+                            [c[2][0], c[2][1], c[2][2]],
+                            [c[3][0], c[3][1], c[3][2]],
+                        ],
+                        options: opts,
+                        mask: inst.mask,
+                        intersection_function_table_offset: 0,
+                        acceleration_structure_index: inst.blas_index,
+                    }
+                })
+                .collect();
+            let inst_buf = self.new_buffer_from_slice(&metal_insts)?;
+            let array_with_objs: extern "C" fn(Id, Sel, *const Id, usize) -> Id =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let blas_array = array_with_objs(
+                nsarray_cls,
+                sel("arrayWithObjects:count:"),
+                accel.blases.as_ptr(),
+                accel.blases.len(),
+            );
+
+            let tlas_desc = msg0_id(inst_cls, sel("descriptor"));
+            msg1_void(tlas_desc, sel("setInstanceDescriptorBuffer:"), inst_buf.raw);
+            set_usize(tlas_desc, sel("setInstanceDescriptorBufferOffset:"), 0);
+            set_usize(tlas_desc, sel("setInstanceDescriptorStride:"), 64);
+            set_usize(tlas_desc, sel("setInstanceCount:"), metal_insts.len());
+            msg1_void(tlas_desc, sel("setInstancedAccelerationStructures:"), blas_array);
+
+            let tlas_sizes = get_sizes(self.raw, sel("accelerationStructureSizesWithDescriptor:"), tlas_desc);
+            let tlas = new_accel(
+                self.raw,
+                sel("newAccelerationStructureWithSize:"),
+                tlas_sizes.acceleration_structure_size.max(256),
+            );
+            if tlas.is_null() {
+                return Err("Metal HW-BVH: TLAS reallocation failed".into());
+            }
+            let scratch_cap = (tlas_sizes.build_scratch_buffer_size.max(256) + 255) & !255;
+            let scratch_raw = new_buf(self.raw, sel("newBufferWithLength:options:"), scratch_cap, 32);
+            if scratch_raw.is_null() {
+                msg0_void(tlas, sel("release"));
+                return Err("Metal HW-BVH: TLAS scratch allocation failed".into());
+            }
+            let scratch = MetalBuffer { raw: scratch_raw, len: scratch_cap };
+
+            let cmd = msg0_id(queue.raw, sel("commandBuffer"));
+            let tlas_enc = msg0_id(cmd, sel("accelerationStructureCommandEncoder"));
+            build_fn(
+                tlas_enc,
+                sel("buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:"),
+                tlas,
+                tlas_desc,
+                scratch.raw,
+                0,
+            );
+            msg0_void(tlas_enc, sel("endEncoding"));
+            msg0_void(cmd, sel("commit"));
+            msg0_void(cmd, sel("waitUntilCompleted"));
+            let err = msg0_id(cmd, sel("error"));
+            if !err.is_null() {
+                let msg = nserror_to_string(err);
+                msg0_void(tlas, sel("release"));
+                return Err(format!("Metal HW-BVH TLAS rebuild failed: {msg}"));
+            }
+            let old = std::mem::replace(&mut accel.raw, tlas);
+            if !old.is_null() {
+                msg0_void(old, sel("release"));
+            }
+            Ok(())
+        }
+    }
+
     pub fn new_command_queue(&self) -> Result<MetalCommandQueue, String> {
         let q = unsafe { msg0_id(self.raw, sel("newCommandQueue")) };
         if q.is_null() { return Err("Metal: newCommandQueue failed".into()); }
