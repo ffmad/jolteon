@@ -479,20 +479,55 @@ pub fn load_glb_with_rig(
     load_gltf_core_with_rig(scene, &root, &BinSource::Slices(&slices), None, None, alias)
 }
 
+/// Imported KHR punctual light bound to a glTF node with optional BlueDraft ID & actor mount.
+#[derive(Clone, Debug)]
+pub struct GlbRigLight {
+    pub node_idx: usize,
+    pub scene_light_idx: usize,
+    pub id: String,
+    pub name: String,
+    pub mount: Option<String>,
+    pub rest_light: Light,
+}
+
+/// Absolute local TRS override for a named child pivot under an actor.
+#[derive(Clone, Debug, Default)]
+pub struct PivotOverride {
+    pub translation: Option<[f32; 3]>,
+    pub rotation: Option<[f32; 4]>,
+    pub scale: Option<[f32; 3]>,
+}
+
+/// Absolute world root TRS and child pivot overrides for a mounted BlueDraft placement actor.
+#[derive(Clone, Debug, Default)]
+pub struct ActorOverride {
+    pub translation: Option<[f32; 3]>,
+    pub rotation: Option<[f32; 4]>,
+    pub scale: Option<[f32; 3]>,
+    pub pivots: BTreeMap<String, PivotOverride>,
+}
+
 /// Rigid glTF node hierarchy and animation clips for zero-copy in-memory pose evaluation.
 #[derive(Clone, Debug, Default)]
 pub struct GlbRig {
     nodes: Vec<GlbRigNode>,
     roots: Vec<usize>,
     clips: Vec<GlbClip>,
+    lights: Vec<GlbRigLight>,
+    actor_nodes: BTreeMap<String, usize>,
+    actor_pivots: BTreeMap<String, BTreeMap<String, usize>>,
+    actor_scene_objs: BTreeMap<String, Vec<usize>>,
 }
 
 #[derive(Clone, Debug)]
 struct GlbRigNode {
+    name: String,
+    placement_id: Option<String>,
     rest_matrix: Option<Mat4>,
     rest_t: Vec3,
     rest_r: [f32; 4],
     rest_s: Vec3,
+    rest_world_zup: Mat4,
     children: Vec<usize>,
     scene_objs: Vec<usize>,
 }
@@ -639,6 +674,164 @@ impl GlbTrack {
 impl GlbRig {
     pub fn clip_names(&self) -> Vec<&str> {
         self.clips.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    pub fn lights(&self) -> &[GlbRigLight] {
+        &self.lights
+    }
+
+    pub fn actor_ids(&self) -> Vec<&str> {
+        self.actor_nodes.keys().map(String::as_str).collect()
+    }
+
+    pub fn has_actor(&self, actor_id: &str) -> bool {
+        self.actor_nodes.contains_key(actor_id)
+    }
+
+    pub fn actor_rest_world(&self, actor_id: &str) -> Option<Mat4> {
+        let &ni = self.actor_nodes.get(actor_id)?;
+        self.nodes.get(ni).map(|n| n.rest_world_zup)
+    }
+
+    pub fn node_rest_world(&self, node_idx: usize) -> Option<Mat4> {
+        self.nodes.get(node_idx).map(|n| n.rest_world_zup)
+    }
+
+    pub fn actor_pivot_names(&self, actor_id: &str) -> Vec<&str> {
+        self.actor_pivots
+            .get(actor_id)
+            .map(|m| m.keys().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn has_actor_pivot(&self, actor_id: &str, pivot_name: &str) -> bool {
+        self.actor_pivots
+            .get(actor_id)
+            .is_some_and(|m| m.contains_key(pivot_name))
+    }
+
+    pub fn actor_scene_objs(&self, actor_id: &str) -> &[usize] {
+        self.actor_scene_objs
+            .get(actor_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Evaluate full-state non-cumulative actor world root TRS and child pivot local TRS overrides
+    /// on top of neutral rest transforms, updating all bound `SceneObject`s in place.
+    /// Returns `(actor_id -> current world Z-up Mat4, per-node current world Z-up Mat4)`.
+    pub fn apply_actor_overrides(
+        &self,
+        scene: &mut Scene,
+        up_is_yup: bool,
+        overrides: &BTreeMap<String, ActorOverride>,
+    ) -> Result<(BTreeMap<String, Mat4>, Vec<Mat4>), String> {
+        if self.nodes.is_empty() {
+            return Ok((BTreeMap::new(), Vec::new()));
+        }
+
+        let yup_to_zup = Mat4::yup_to_zup();
+        let zup_to_yup = yup_to_zup.inverse();
+
+        let mut locals: Vec<Mat4> = self
+            .nodes
+            .iter()
+            .map(|n| {
+                n.rest_matrix.unwrap_or_else(|| {
+                    Mat4::from_translation(n.rest_t)
+                        * Mat4::from_quat(n.rest_r)
+                        * Mat4::from_scale(n.rest_s)
+                })
+            })
+            .collect();
+
+        let mut world_overrides: BTreeMap<usize, Mat4> = BTreeMap::new();
+        for (actor_id, ov) in overrides {
+            let Some(&actor_ni) = self.actor_nodes.get(actor_id) else {
+                continue;
+            };
+            if ov.translation.is_some() || ov.rotation.is_some() || ov.scale.is_some() {
+                let rn = &self.nodes[actor_ni];
+                let t = ov.translation.map(Vec3::from_array).unwrap_or(rn.rest_t);
+                let r = ov.rotation.map(quat_norm).unwrap_or(rn.rest_r);
+                let s = ov.scale.map(Vec3::from_array).unwrap_or(rn.rest_s);
+                let trs = Mat4::from_translation(t) * Mat4::from_quat(r) * Mat4::from_scale(s);
+                let world_zup = if up_is_yup {
+                    yup_to_zup * trs
+                } else {
+                    trs * yup_to_zup
+                };
+                world_overrides.insert(actor_ni, world_zup);
+            }
+            for (pivot_name, pov) in &ov.pivots {
+                let piv_ni = self
+                    .actor_pivots
+                    .get(actor_id)
+                    .and_then(|m| m.get(pivot_name))
+                    .copied()
+                    .ok_or_else(|| format!("unknown pivot '{pivot_name}' on actor '{actor_id}'"))?;
+                let rn = &self.nodes[piv_ni];
+                let t = pov.translation.map(Vec3::from_array).unwrap_or(rn.rest_t);
+                let r = pov.rotation.map(quat_norm).unwrap_or(rn.rest_r);
+                let s = pov.scale.map(Vec3::from_array).unwrap_or(rn.rest_s);
+                let trs = Mat4::from_translation(t) * Mat4::from_quat(r) * Mat4::from_scale(s);
+                locals[piv_ni] = if up_is_yup {
+                    trs
+                } else {
+                    zup_to_yup * trs * yup_to_zup
+                };
+            }
+        }
+
+        let mut cur_worlds = vec![Mat4::IDENTITY; self.nodes.len()];
+
+        fn propagate_ov(
+            ni: usize,
+            parent_m: Mat4,
+            nodes: &[GlbRigNode],
+            locals: &[Mat4],
+            world_overrides: &BTreeMap<usize, Mat4>,
+            cur_worlds: &mut [Mat4],
+            scene: &mut Scene,
+        ) {
+            let world_m = world_overrides
+                .get(&ni)
+                .copied()
+                .unwrap_or_else(|| parent_m * locals[ni]);
+            cur_worlds[ni] = world_m;
+            for &oi in &nodes[ni].scene_objs {
+                if let Some(obj) = scene.objects.get_mut(oi) {
+                    obj.set_transform(world_m);
+                }
+            }
+            for &ci in &nodes[ni].children {
+                if ci < nodes.len() {
+                    propagate_ov(ci, world_m, nodes, locals, world_overrides, cur_worlds, scene);
+                }
+            }
+        }
+
+        for &root_i in &self.roots {
+            if root_i < self.nodes.len() {
+                propagate_ov(
+                    root_i,
+                    yup_to_zup,
+                    &self.nodes,
+                    &locals,
+                    &world_overrides,
+                    &mut cur_worlds,
+                    scene,
+                );
+            }
+        }
+
+        let mut actor_worlds = BTreeMap::new();
+        for (aid, &ani) in &self.actor_nodes {
+            if let Some(&wm) = cur_worlds.get(ani) {
+                actor_worlds.insert(aid.clone(), wm);
+            }
+        }
+        Ok((actor_worlds, cur_worlds))
     }
 
     /// Evaluate rigid node transforms for rest pose (`None`) or a named clip timestamp and
@@ -1103,6 +1296,7 @@ fn load_gltf_core_with_rig<'a>(
         let mut est_t = 0usize;
         let mut has_any_uv = false;
         let mut has_any_tan = false;
+        let mut has_any_color = false;
         for prim in prims {
             if let Some(attrs) = prim.get("attributes") {
                 if let Some(pa) = attrs.get("POSITION").and_then(|v| v.as_usize()) {
@@ -1116,16 +1310,19 @@ fn load_gltf_core_with_rig<'a>(
                 }
                 if attrs.get("TEXCOORD_0").is_some() { has_any_uv = true; }
                 if attrs.get("TANGENT").is_some() { has_any_tan = true; }
+                if attrs.get("COLOR_0").is_some() { has_any_color = true; }
             }
         }
         mesh.positions.reserve_exact(est_v);
         mesh.normals.reserve_exact(est_v);
         if has_any_uv { mesh.uvs.reserve_exact(est_v); }
         if has_any_tan { mesh.tangents.reserve_exact(est_v); }
+        if has_any_color { mesh.colors.reserve_exact(est_v); }
         mesh.indices.reserve_exact(est_t);
         mesh.tri_materials.reserve_exact(est_t);
 
         let mut any_uv = false;
+        let mut any_color = false;
         // Sculta face provenance (`SCULTA_provenance`): mesh-level records + per-primitive triangle ids.
         let prov_records: Vec<jolteon_ir::ProvenanceRecord> = mj
             .get("extensions")
@@ -1153,7 +1350,26 @@ fn load_gltf_core_with_rig<'a>(
             let nrm_opt = attrs.get("NORMAL").and_then(|v| v.as_usize()).and_then(|a| fetch_accessor_raw(a, 12));
             let uv_opt = attrs.get("TEXCOORD_0").and_then(|v| v.as_usize()).and_then(|a| fetch_accessor_raw(a, 8));
             let tan_opt = attrs.get("TANGENT").and_then(|v| v.as_usize()).and_then(|a| fetch_accessor_raw(a, 16));
+            let col_opt = attrs.get("COLOR_0").and_then(|v| v.as_usize()).and_then(|a| {
+                let acc = accessors.get(a)?;
+                let comps = match acc.get("type").and_then(|v| v.as_str()) {
+                    Some("VEC3") => 3usize,
+                    Some("VEC4") => 4usize,
+                    _ => return None,
+                };
+                let comp_type = acc.get("componentType").and_then(|v| v.as_usize())?;
+                let comp_bytes = match comp_type {
+                    5126 => 4usize, // FLOAT
+                    5123 => 2usize, // UNSIGNED_SHORT (normalized)
+                    5121 => 1usize, // UNSIGNED_BYTE (normalized)
+                    _ => return None,
+                };
+                let elem_bytes = comps * comp_bytes;
+                let (raw, count, stride, ct) = fetch_accessor_raw(a, elem_bytes)?;
+                Some((raw, count, stride, ct, comps))
+            });
             if uv_opt.is_some() { any_uv = true; }
+            if col_opt.is_some() { any_color = true; }
 
             let base_v = mesh.positions.len() as u32;
             let ps: &[u8] = &pos_bytes;
@@ -1204,6 +1420,43 @@ fn load_gltf_core_with_rig<'a>(
                     let p = v * ts;
                     if p + 16 > tbs.len() { break; }
                     mesh.tangents.push([f32_le(tbs, p), f32_le(tbs, p + 4), f32_le(tbs, p + 8), f32_le(tbs, p + 12)]);
+                }
+            }
+
+            if any_color {
+                if mesh.colors.len() < base_v as usize {
+                    mesh.colors.resize(base_v as usize, [1.0, 1.0, 1.0, 1.0]);
+                }
+                if let Some((ref cb, cc, cs, ct, comps)) = col_opt {
+                    let cbs: &[u8] = cb;
+                    let lim = added_v.min(cc);
+                    let comp_bytes = match ct {
+                        5126 => 4usize,
+                        5123 => 2usize,
+                        _ => 1usize,
+                    };
+                    let elem_bytes = comps * comp_bytes;
+                    for v in 0..lim {
+                        let p = v * cs;
+                        if p + elem_bytes > cbs.len() { break; }
+                        let read_c = |ci: usize| -> f32 {
+                            let o = p + ci * comp_bytes;
+                            match ct {
+                                5126 => f32_le(cbs, o),
+                                5123 => u16::from_le_bytes([cbs[o], cbs[o + 1]]) as f32 * (1.0 / 65535.0),
+                                _ => cbs[o] as f32 * (1.0 / 255.0),
+                            }
+                            .clamp(0.0, 1.0)
+                        };
+                        let r = read_c(0);
+                        let g = read_c(1);
+                        let b = read_c(2);
+                        let a = if comps >= 4 { read_c(3) } else { 1.0 };
+                        mesh.colors.push([r, g, b, a]);
+                    }
+                }
+                while mesh.colors.len() < mesh.positions.len() {
+                    mesh.colors.push([1.0, 1.0, 1.0, 1.0]);
                 }
             }
 
@@ -1294,6 +1547,7 @@ fn load_gltf_core_with_rig<'a>(
         }
         if mesh.normals.len() != mesh.positions.len() { mesh.normals.clear(); }
         if mesh.tangents.len() != mesh.positions.len() { mesh.tangents.clear(); }
+        if mesh.colors.len() != mesh.positions.len() { mesh.colors.clear(); }
         (mesh, mname)
     };
 
@@ -1457,6 +1711,8 @@ fn load_gltf_core_with_rig<'a>(
 
     let mut created_objs = Vec::new();
     let mut node_objs: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut node_worlds: Vec<Mat4> = vec![Mat4::IDENTITY; nodes.len()];
+    let mut rig_lights: Vec<GlbRigLight> = Vec::new();
     let yup_to_zup = Mat4::yup_to_zup();
 
     #[allow(clippy::too_many_arguments)]
@@ -1471,10 +1727,15 @@ fn load_gltf_core_with_rig<'a>(
         scene: &mut Scene,
         out_objs: &mut Vec<usize>,
         node_objs: &mut [Vec<usize>],
+        node_worlds: &mut [Mat4],
+        rig_lights: &mut Vec<GlbRigLight>,
     ) {
         let Some(node) = nodes.get(ni) else { return };
         let local_m = parse_gltf_node_matrix(node);
         let world_m = parent_m * local_m;
+        if ni < node_worlds.len() {
+            node_worlds[ni] = world_m;
+        }
         let node_name = node.get("name").and_then(|v| v.as_str()).unwrap_or("");
 
         if let Some(mi) = node.get("mesh").and_then(|v| v.as_usize()) {
@@ -1567,13 +1828,46 @@ fn load_gltf_core_with_rig<'a>(
                     _ => Light::point(lname, pos, col, intensity, radius),
                 };
                 light.falloff_smooth = property("jolteon_falloff_smooth").unwrap_or(0.0).max(0.0);
+                let scene_light_idx = scene.lights.len();
+                let light_id = node
+                    .get("extras")
+                    .and_then(|e| e.get("blueDraftLightId"))
+                    .and_then(JVal::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| lname.to_string());
+                let light_mount = node
+                    .get("extras")
+                    .and_then(|e| e.get("blueDraftMount"))
+                    .and_then(JVal::as_str)
+                    .map(ToString::to_string);
+                rig_lights.push(GlbRigLight {
+                    node_idx: ni,
+                    scene_light_idx,
+                    id: light_id,
+                    name: lname.to_string(),
+                    mount: light_mount,
+                    rest_light: light.clone(),
+                });
                 scene.lights.push(light);
             }
         }
 
         for ch in node.get("children").and_then(|v| v.as_arr()).unwrap_or(&[]) {
             if let Some(ci) = ch.as_usize() {
-                visit_node(ci, world_m, nodes, mesh_ids, cameras_j, khr_lights, alias, scene, out_objs, node_objs);
+                visit_node(
+                    ci,
+                    world_m,
+                    nodes,
+                    mesh_ids,
+                    cameras_j,
+                    khr_lights,
+                    alias,
+                    scene,
+                    out_objs,
+                    node_objs,
+                    node_worlds,
+                    rig_lights,
+                );
             }
         }
     }
@@ -1593,7 +1887,20 @@ fn load_gltf_core_with_rig<'a>(
         for ni in 0..nodes.len() {
             if !has_parent[ni] {
                 rig_roots.push(ni);
-                visit_node(ni, yup_to_zup, nodes, &mesh_scene_ids, cameras_j, khr_lights, alias, scene, &mut created_objs, &mut node_objs);
+                visit_node(
+                    ni,
+                    yup_to_zup,
+                    nodes,
+                    &mesh_scene_ids,
+                    cameras_j,
+                    khr_lights,
+                    alias,
+                    scene,
+                    &mut created_objs,
+                    &mut node_objs,
+                    &mut node_worlds,
+                    &mut rig_lights,
+                );
             }
         }
     }
@@ -1688,11 +1995,24 @@ fn load_gltf_core_with_rig<'a>(
                 .and_then(|v| v.as_arr())
                 .map(|arr| arr.iter().filter_map(JVal::as_usize).collect())
                 .unwrap_or_default();
+            let name = node
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let placement_id = node
+                .get("extras")
+                .and_then(|e| e.get("blueDraftPlacementId"))
+                .and_then(JVal::as_str)
+                .map(ToString::to_string);
             GlbRigNode {
+                name,
+                placement_id,
                 rest_matrix,
                 rest_t,
                 rest_r,
                 rest_s,
+                rest_world_zup: node_worlds.get(ni).copied().unwrap_or(Mat4::IDENTITY),
                 children,
                 scene_objs: std::mem::take(&mut node_objs[ni]),
             }
@@ -1761,10 +2081,48 @@ fn load_gltf_core_with_rig<'a>(
         rig_clips.push(GlbClip { name: cname, duration_s, tracks });
     }
 
+    let mut actor_nodes: BTreeMap<String, usize> = BTreeMap::new();
+    for (ni, rn) in rig_nodes.iter().enumerate() {
+        if let Some(ref pid) = rn.placement_id {
+            actor_nodes.entry(pid.clone()).or_insert(ni);
+        }
+    }
+    let mut actor_pivots: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut actor_scene_objs: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    fn collect_actor_descendants(
+        ni: usize,
+        root_ni: usize,
+        nodes: &[GlbRigNode],
+        pivots: &mut BTreeMap<String, usize>,
+        objs: &mut Vec<usize>,
+    ) {
+        let Some(rn) = nodes.get(ni) else { return };
+        objs.extend_from_slice(&rn.scene_objs);
+        if ni != root_ni && !rn.name.is_empty() {
+            pivots.entry(rn.name.clone()).or_insert(ni);
+        }
+        for &ci in &rn.children {
+            if ci < nodes.len() {
+                collect_actor_descendants(ci, root_ni, nodes, pivots, objs);
+            }
+        }
+    }
+    for (aid, &ani) in &actor_nodes {
+        let mut pivots = BTreeMap::new();
+        let mut objs = Vec::new();
+        collect_actor_descendants(ani, ani, &rig_nodes, &mut pivots, &mut objs);
+        actor_pivots.insert(aid.clone(), pivots);
+        actor_scene_objs.insert(aid.clone(), objs);
+    }
+
     let rig = GlbRig {
         nodes: rig_nodes,
         roots: rig_roots,
         clips: rig_clips,
+        lights: rig_lights,
+        actor_nodes,
+        actor_pivots,
+        actor_scene_objs,
     };
 
     Ok((created_objs, rig))

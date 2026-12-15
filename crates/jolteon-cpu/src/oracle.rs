@@ -218,6 +218,9 @@ pub fn audit_render(
     acc.finalize(scene, bvh, cfg, elapsed_ms)
 }
 
+mod triangle_bounds;
+use triangle_bounds::TriangleBounds;
+
 /// Evaluate all 9 falsifiable mathematical invariants without requiring a prebuilt CPU [`SceneBvh`].
 ///
 /// Traces the few audit rays (camera clearance and occluded-object attribution) directly against
@@ -229,11 +232,41 @@ pub fn audit_render_no_bvh(
     cfg: &RenderConfig,
     elapsed_ms: f64,
 ) -> RenderAudit {
+    audit_uploaded(scene, buf, rgba8, cfg, elapsed_ms, &std::sync::OnceLock::new())
+}
+
+/// Object-local geometry belongs to one immutable upload. Pose, LOD and camera
+/// are evaluated from the live scene at every audit, including strict retries.
+pub struct LocalAuditGeometry {
+    bounds: Vec<jolteon_ir::Aabb>,
+    index: Vec<Option<TriangleBounds>>,
+}
+
+impl LocalAuditGeometry {
+    pub fn from_scene(scene: &Scene) -> Self {
+        let bounds = compute_mesh_local_aabbs(scene);
+        let index = scene.meshes.iter().map(|mesh| {
+            (mesh.indices.len() >= 512).then(|| TriangleBounds::new(mesh))
+        }).collect();
+        Self { bounds, index }
+    }
+}
+
+/// The owner must discard the cache when the mesh buffers are replaced.
+pub fn audit_uploaded(
+    scene: &Scene,
+    buf: &RenderBuffers,
+    rgba8: &[u8],
+    cfg: &RenderConfig,
+    elapsed_ms: f64,
+    cache: &std::sync::OnceLock<LocalAuditGeometry>,
+) -> RenderAudit {
     let acc = collect_audit_accum(scene, buf, rgba8);
     if !cfg.strict {
         return acc.finalize_with_raycast(scene, cfg, elapsed_ms, |_| None);
     }
-    let mesh_aabbs = compute_mesh_local_aabbs(scene);
+    let local = cache.get_or_init(|| LocalAuditGeometry::from_scene(scene));
+    let mesh_aabbs = &local.bounds;
     let obj_bounds: Vec<(usize, jolteon_ir::Aabb)> = scene
         .objects
         .iter()
@@ -248,8 +281,9 @@ pub fn audit_render_no_bvh(
             b.is_valid().then_some((oi, b))
         })
         .collect();
-    acc.finalize_with_raycast_aabbs(scene, &mesh_aabbs, cfg, elapsed_ms, |ray| {
-        raycast_scene_direct(scene, &obj_bounds, ray)
+    let index = if obj_bounds.len() >= 32 { &local.index[..] } else { &[] };
+    acc.finalize_with_raycast_aabbs(scene, mesh_aabbs, cfg, elapsed_ms, |ray| {
+        raycast_scene_direct(scene, &obj_bounds, index, ray)
     })
 }
 
@@ -428,6 +462,7 @@ fn ray_aabb_enter(ray: &Ray, aabb: jolteon_ir::Aabb, t_max: f32) -> Option<f32> 
 fn raycast_scene_direct(
     scene: &Scene,
     obj_bounds: &[(usize, jolteon_ir::Aabb)],
+    index: &[Option<TriangleBounds>],
     ray: &Ray,
 ) -> Option<(f32, usize)> {
     let mut candidates: Vec<(f32, usize)> = obj_bounds
@@ -448,35 +483,43 @@ fn raycast_scene_direct(
         };
         let lo = obj.inv_transform.transform_point(ray.origin);
         let ld = obj.inv_transform.transform_vector(ray.dir);
-        for &[i0, i1, i2] in &mesh.indices {
-            let (i0, i1, i2) = (i0 as usize, i1 as usize, i2 as usize);
-            if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() || i2 >= mesh.positions.len() {
-                continue;
+        let mut trace = |tris: &[[u32; 3]]| {
+            for &[i0, i1, i2] in tris {
+                let (i0, i1, i2) = (i0 as usize, i1 as usize, i2 as usize);
+                if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() || i2 >= mesh.positions.len() {
+                    continue;
+                }
+                let p0 = mesh.positions[i0];
+                let e1 = mesh.positions[i1] - p0;
+                let e2 = mesh.positions[i2] - p0;
+                let h = ld.cross(e2);
+                let det = e1.dot(h);
+                if det.abs() < 1e-12 {
+                    continue;
+                }
+                let inv_det = 1.0 / det;
+                let s = lo - p0;
+                let u = s.dot(h) * inv_det;
+                if !(0.0..=1.0).contains(&u) {
+                    continue;
+                }
+                let q = s.cross(e1);
+                let v = ld.dot(q) * inv_det;
+                if v < 0.0 || u + v > 1.0 {
+                    continue;
+                }
+                let t = e2.dot(q) * inv_det;
+                if t >= ray.t_min && t < best_t {
+                    best_t = t;
+                    best_obj = Some(oi);
+                }
             }
-            let p0 = mesh.positions[i0];
-            let e1 = mesh.positions[i1] - p0;
-            let e2 = mesh.positions[i2] - p0;
-            let h = ld.cross(e2);
-            let det = e1.dot(h);
-            if det.abs() < 1e-12 {
-                continue;
-            }
-            let inv_det = 1.0 / det;
-            let s = lo - p0;
-            let u = s.dot(h) * inv_det;
-            if !(0.0..=1.0).contains(&u) {
-                continue;
-            }
-            let q = s.cross(e1);
-            let v = ld.dot(q) * inv_det;
-            if v < 0.0 || u + v > 1.0 {
-                continue;
-            }
-            let t = e2.dot(q) * inv_det;
-            if t >= ray.t_min && t < best_t {
-                best_t = t;
-                best_obj = Some(oi);
-            }
+        };
+        if let Some(Some(bounds)) = index.get(obj.mesh_idx) {
+            let local = Ray::new(lo, ld, ray.t_min, ray.t_max);
+            bounds.visit(&local, &mesh.indices, trace);
+        } else {
+            trace(&mesh.indices);
         }
     }
     best_obj.map(|oi| (best_t, oi))
@@ -1250,7 +1293,7 @@ impl StreamingAuditAccum {
         closest_hit: F,
     ) -> RenderAudit
     where
-        F: Fn(&Ray) -> Option<(f32, usize)>,
+        F: Fn(&Ray) -> Option<(f32, usize)> + Sync,
     {
         let mesh_aabbs = compute_mesh_local_aabbs(scene);
         self.finalize_with_raycast_aabbs(scene, &mesh_aabbs, cfg, elapsed_ms, closest_hit)
@@ -1265,7 +1308,7 @@ impl StreamingAuditAccum {
         closest_hit: F,
     ) -> RenderAudit
     where
-        F: Fn(&Ray) -> Option<(f32, usize)>,
+        F: Fn(&Ray) -> Option<(f32, usize)> + Sync,
     {
         let w = self.w;
         let h = self.h;
@@ -1362,9 +1405,12 @@ impl StreamingAuditAccum {
         } else { 1.0 };
         let mut pending_occluded: Vec<(String, String, bool, f32)> = Vec::new();
 
-        for obj in &scene.objects {
+        // Missing objects can outnumber visible ones by orders of magnitude.
+        // Evaluate their independent rays concurrently, then report in input
+        // order. Camera clearance and every triangle test are unchanged.
+        let inspect = |obj: &jolteon_ir::SceneObject| {
             if !obj.visible || (!obj.visible_camera && !obj.is_hero) || (obj.is_collision_hull && !cfg.include_collision_hulls) || obj.lod_level != cfg.lod_level {
-                continue;
+                return None;
             }
             let b = mesh_aabbs
                 .get(obj.mesh_idx)
@@ -1374,6 +1420,29 @@ impl StreamingAuditAccum {
                 let to_cam = (scene.camera.pos - b.center()).try_normalize().unwrap_or(Vec3::ZERO);
                 to_cam.dot(axis) < eb_cos + 0.03
             });
+            let mut hit = None;
+            if b.is_valid() && !collimated_off_axis && self.obj_slot(obj.id).is_none() {
+                let to_c = b.center() - scene.camera.pos;
+                let dist = to_c.len();
+                if dist > 1e-4 {
+                    hit = closest_hit(&Ray::new(scene.camera.pos, to_c * (1.0 / dist), 1e-4, dist));
+                }
+            }
+            Some((b, collimated_off_axis, hit))
+        };
+        let mut hits = Vec::new();
+        if scene.objects.len() >= 128 && cfg.strict {
+            hits.resize_with(scene.objects.len(), std::sync::OnceLock::new);
+            crate::sampler::parallel_for_chunks(hits.len(), |i| {
+                hits[i].get_or_init(|| inspect(&scene.objects[i]));
+            });
+        }
+        for (i, obj) in scene.objects.iter().enumerate() {
+            let result = match hits.get(i) {
+                Some(cell) => *cell.get().expect("completed audit ray"),
+                None => inspect(obj),
+            };
+            let Some((b, collimated_off_axis, hit)) = result else { continue; };
             let mut p_min = [1.0f32, 1.0];
             let mut p_max = [0.0f32, 0.0];
             let mut any_proj = false;
@@ -1419,17 +1488,11 @@ impl StreamingAuditAccum {
 
             let mut occluder = None;
             let mut occluder_is_hero = false;
-            if vis_px == 0 && b.is_valid() && !collimated_off_axis {
-                let to_c = b.center() - scene.camera.pos;
-                let dist = to_c.len();
-                if dist > 1e-4 {
-                    if let Some((_, hit_oi)) = closest_hit(&Ray::new(scene.camera.pos, to_c * (1.0 / dist), 1e-4, dist)) {
-                        let hit_obj = &scene.objects[hit_oi];
-                        if hit_obj.id != obj.id {
-                            occluder = Some(hit_obj.name.clone());
-                            occluder_is_hero = hit_obj.is_hero;
-                        }
-                    }
+            if let Some((_, hit_oi)) = hit {
+                let hit_obj = &scene.objects[hit_oi];
+                if hit_obj.id != obj.id {
+                    occluder = Some(hit_obj.name.clone());
+                    occluder_is_hero = hit_obj.is_hero;
                 }
             }
 
@@ -1546,6 +1609,43 @@ impl StreamingAuditAccum {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uploaded_audit_matches_direct_occlusion_across_pose_changes() {
+        use crate::fixtures::make_sphere;
+        use jolteon_ir::{Mat4, SceneObject};
+        use std::sync::OnceLock;
+        let mut scene = Scene::default();
+        let mesh = scene.add_mesh(make_sphere("orb", 0.25, 32, 16));
+        for i in 0..160 {
+            let mut object = SceneObject::new(i + 1, format!("instance_{i}"), mesh);
+            object.set_transform(Mat4::from_translation(Vec3::new(0.0, i as f32, 0.0)));
+            scene.add_object(object);
+        }
+        scene.camera.pos = Vec3::new(0., -4., 0.);
+        scene.camera.target = Vec3::ZERO;
+        let mut cfg = RenderConfig { width: 8, height: 8, strict: false, ..Default::default() };
+        let buf = RenderBuffers::new(8,8,0);
+        let pixels = vec![0;8*8*4];
+        let cache = OnceLock::new();
+        let _ = audit_uploaded(&scene,&buf,&pixels,&cfg,1.,&cache);
+        assert!(cache.get().is_none());
+        cfg.strict = true;
+        let mut owners = Vec::new();
+        for x in [0., 10., 0.] {
+            scene.objects[0].set_transform(Mat4::from_translation(Vec3::new(x, 0., 0.)));
+            let before = audit_render_no_bvh(&scene,&buf,&pixels,&cfg,1.);
+            let after = audit_uploaded(&scene,&buf,&pixels,&cfg,1.,&cache);
+            assert_eq!(before.format_summary(&scene, &cfg),after.format_summary(&scene, &cfg));
+            assert_eq!(before.failures,after.failures);
+            assert_eq!(after.objects.len(),160);
+            owners.push(after.objects[159].occluder.clone());
+        }
+        assert!(cache.get().is_some());
+        assert_eq!(owners[0].as_deref(), Some("instance_0"));
+        assert_eq!(owners[1].as_deref(), Some("instance_1"));
+        assert_eq!(owners[0],owners[2]);
+    }
 
     #[test]
     fn format_summary_caps_large_object_and_light_lists_while_surfacing_occluded_hero() {

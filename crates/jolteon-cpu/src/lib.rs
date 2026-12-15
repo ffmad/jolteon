@@ -8,6 +8,7 @@
 //! - `.glb` (Forma/Hullyeah interop), `.obj`, `.stl`, `.usda`, native `.blend` SDNA (`loaders`, `blend`)
 //! - 9-Invariant `--strict` Render Oracle & ~95-Token `inspect()` (`oracle`)
 
+pub mod basis;
 pub mod blend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod blender_bridge;
@@ -302,8 +303,9 @@ pub fn render_scene_streaming_png<W: std::io::Write>(
                     let tri = &bvh.tris[hit.tri_idx as usize];
                     let pos = ray.at(hit.t);
                     let (n, uv, tan) = tri.interp_shading(scene, hit.u, hit.v);
+                    let vcol = tri.interp_color(scene, hit.u, hit.v);
                     let gn = tri.geom_normal();
-                    let sp = SurfacePoint::resolve(&scene.materials[tri.mat_idx as usize], &scene.textures, pos, gn, n, tan, uv, ray.dir.dot(gn) <= 0.0);
+                    let sp = SurfacePoint::resolve_colored(&scene.materials[tri.mat_idx as usize], &scene.textures, pos, gn, n, tan, uv, vcol, ray.dir.dot(gn) <= 0.0);
                     baked_env.eval_irradiance_sh(sp.shading_n) * sp.base_color * INV_PI + sp.emission
                 } else {
                     baked_env.eval_dir(ray.dir)

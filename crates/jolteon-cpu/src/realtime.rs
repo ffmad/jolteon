@@ -244,7 +244,8 @@ pub fn render_realtime_frame_into(
                 };
                 let geom_n = tri.geom_normal();
                 let front = ray.dir.dot(geom_n) <= 0.0;
-                let mut sp = SurfacePoint::resolve_realtime(mat, &scene.textures, pos, geom_n, interp_n, tan, uv, front);
+                let vcol = tri.interp_color(scene, hit.u, hit.v);
+                let mut sp = SurfacePoint::resolve_realtime_colored(mat, &scene.textures, pos, geom_n, interp_n, tan, uv, vcol, front);
                 let wo = (-ray.dir).normalize();
                 let nov_raw = sp.shading_n.dot(wo);
                 if nov_raw < 0.05 {
@@ -286,7 +287,9 @@ pub fn render_realtime_frame_into(
                     let c_unocc = eval_rt_light_pre(&sp, light, wo);
                     let u_lum = c_unocc.luminance();
                     if u_lum <= 1e-5 { continue; }
-                    let vis = if li == 0 {
+                    let vis = if li == 0 || cfg.all_light_shadows || cfg.low_noise_preview {
+                        let l_ign1 = if li == 0 { ign1 } else { (ign1 + li as f32 * 0.61803399f32).fract() };
+                        let l_ign2 = if li == 0 { ign2 } else { (ign2 + li as f32 * 0.32471796f32).fract() };
                         let is_soft = match light.kind {
                             LightKind::Sun { angular_diameter_rad } => angular_diameter_rad > 1e-4,
                             LightKind::Point { radius } | LightKind::Spot { radius, .. } | LightKind::AreaDisk { radius, .. } => radius > 1e-4,
@@ -299,7 +302,7 @@ pub fn render_realtime_frame_into(
                                 LightKind::Sun { angular_diameter_rad } => {
                                     if angular_diameter_rad > 1e-4 {
                                         let r = (((tap as f32 + 0.5) / taps as f32).sqrt()) * (angular_diameter_rad * 0.5).sin();
-                                        let phi = (ign1 + tap as f32 * 0.381966011f32).fract() * std::f32::consts::TAU;
+                                        let phi = (l_ign1 + tap as f32 * 0.381966011f32).fract() * std::f32::consts::TAU;
                                         let d = (light.neg_dir + light.lr * (r * phi.cos()) + light.lu * (r * phi.sin())).normalize();
                                         (d, 1e6)
                                     } else {
@@ -309,7 +312,7 @@ pub fn render_realtime_frame_into(
                                 LightKind::Point { radius } | LightKind::Spot { radius, .. } => {
                                     let target = if radius > 1e-4 {
                                         let u1 = (tap as f32 + 0.5) / taps as f32;
-                                        let u2 = (ign1 + tap as f32 * 0.381966011f32).fract();
+                                        let u2 = (l_ign1 + tap as f32 * 0.381966011f32).fract();
                                         let z = 1.0 - 2.0 * u1;
                                         let r = (1.0 - z * z).max(0.0).sqrt();
                                         let phi = u2 * std::f32::consts::TAU;
@@ -322,8 +325,8 @@ pub fn render_realtime_frame_into(
                                     (to_l * (1.0 / d), d)
                                 }
                                 LightKind::AreaRect { size_x, size_y, .. } => {
-                                    let u1 = (ign1 + tap as f32 * 0.754877666f32).fract() - 0.5;
-                                    let u2 = (ign2 + tap as f32 * 0.569840291f32).fract() - 0.5;
+                                    let u1 = (l_ign1 + tap as f32 * 0.754877666f32).fract() - 0.5;
+                                    let u2 = (l_ign2 + tap as f32 * 0.569840291f32).fract() - 0.5;
                                     let target = light.pos + light.lr * (u1 * size_x) + light.lu * (u2 * size_y);
                                     let to_l = target - pos;
                                     let d = to_l.len().max(1e-4);
@@ -331,7 +334,7 @@ pub fn render_realtime_frame_into(
                                 }
                                 LightKind::AreaDisk { radius, .. } => {
                                     let r = (((tap as f32 + 0.5) / taps as f32).sqrt()) * radius;
-                                    let phi = (ign1 + tap as f32 * 0.381966011f32).fract() * std::f32::consts::TAU;
+                                    let phi = (l_ign1 + tap as f32 * 0.381966011f32).fract() * std::f32::consts::TAU;
                                     let target = light.pos + light.lr * (r * phi.cos()) + light.lu * (r * phi.sin());
                                     let to_l = target - pos;
                                     let d = to_l.len().max(1e-4);
@@ -426,7 +429,17 @@ pub fn render_realtime_frame_into(
 
     // Pass 2B: Single-scattering shadowed volumetric fog & god rays (zero overhead when density == 0)
     if scene.volume.is_active() {
-        apply_world_volume_raymarch(scene, bvh, env, buf, w, h, frame_idx, false);
+        apply_world_volume_raymarch(
+            scene,
+            bvh,
+            env,
+            buf,
+            w,
+            h,
+            frame_idx,
+            false,
+            cfg.all_light_shadows || cfg.low_noise_preview,
+        );
     }
 
     // Pass 3: Snow-grade Real-Time TAA (4-tap depth-validated + negative-lobe Catmull-Rom + YCoCg + still avg)
@@ -465,6 +478,7 @@ pub(crate) fn apply_world_volume_raymarch(
     h: usize,
     frame_idx: u32,
     depth_is_view_z: bool,
+    all_lights: bool,
 ) {
     let vol = scene.volume;
     if !vol.is_active() || w == 0 || h == 0 {
@@ -485,7 +499,11 @@ pub(crate) fn apply_world_volume_raymarch(
         .any(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0)
         || scene.objects.iter().any(|o| !o.casts_shadow);
 
-    let lights_pre: Vec<RtLightPre> = scene.lights.iter().take(8).map(RtLightPre::from_light).collect();
+    let lights_pre: Vec<RtLightPre> = if all_lights {
+        scene.lights.iter().map(RtLightPre::from_light).collect()
+    } else {
+        scene.lights.iter().take(8).map(RtLightPre::from_light).collect()
+    };
     let frame_f = (frame_idx & 31) as f32;
     let beauty_ptr = buf.beauty.as_mut_ptr() as usize;
     let depth_slice = &buf.depth;
@@ -1215,7 +1233,8 @@ pub fn shade_bvh_hit_fast(
     let geom_n = tri.geom_normal();
     let front = ray.dir.dot(geom_n) <= 0.0;
     let mat = &scene.materials[tri.mat_idx as usize];
-    let mut sp = SurfacePoint::resolve(mat, &scene.textures, pos, geom_n, interp_n, tan, uv, front);
+    let vcol = tri.interp_color(scene, hit.u, hit.v);
+    let mut sp = SurfacePoint::resolve_colored(mat, &scene.textures, pos, geom_n, interp_n, tan, uv, vcol, front);
     let wo = (-ray.dir).normalize();
     sp.clamp_view_normal(wo);
 

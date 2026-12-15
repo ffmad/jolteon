@@ -25,6 +25,8 @@ pub struct Mesh {
     pub uvs: Vec<Vec2>,
     /// Optional tangent `[tx, ty, tz, handedness]` (matches glTF `TANGENT` / Hullyeah normal baking).
     pub tangents: Vec<[f32; 4]>,
+    /// Optional per-vertex linear RGBA color (matches glTF `COLOR_0`). Empty when absent.
+    pub colors: Vec<[f32; 4]>,
     pub indices: Vec<[u32; 3]>,
     /// Per-triangle material index into `Scene::materials`.
     pub tri_materials: Vec<u32>,
@@ -311,6 +313,8 @@ impl Mesh {
         self.ensure_uvs();
         let had_tangents =
             self.tangents.len() == self.positions.len() && !self.tangents.is_empty();
+        let had_colors =
+            self.colors.len() == self.positions.len() && !self.colors.is_empty();
 
         let quant_pos = |p: Vec3| -> [i64; 3] {
             [
@@ -376,6 +380,16 @@ impl Mesh {
                                 .try_normalize()
                                 .unwrap_or(Vec3::X);
                             self.tangents.push([t.x, t.y, t.z, ta[3]]);
+                        }
+                        if had_colors {
+                            let ca = self.colors[a as usize];
+                            let cb = self.colors[b as usize];
+                            self.colors.push([
+                                0.5 * (ca[0] + cb[0]),
+                                0.5 * (ca[1] + cb[1]),
+                                0.5 * (ca[2] + cb[2]),
+                                0.5 * (ca[3] + cb[3]),
+                            ]);
                         }
                         attr_edge_mid.insert(key, new_idx);
                         Some(new_idx)
@@ -1371,6 +1385,20 @@ pub struct RenderConfig {
     pub rt_sharpen: f32,
     /// Real-Time / Fast Mode: stratified Vogel-disk soft shadow rays per light (`0` = auto: 1 in RT + denoiser, 2 in Fast; `1..=16`).
     pub shadow_samples: u32,
+    /// Real-Time CPU Mode: trace exact BVH soft shadows for every light index `li`, not only `li == 0`
+    /// (used by `--render-basis` so isolated unit-light passes match Metal GPU shadow parity and additivity).
+    pub all_light_shadows: bool,
+    /// Opt-in low-noise video preview mode for Real-Time GPU/CPU rendering: evaluates all lights
+    /// deterministically (eliminating stochastic light-picking salt-and-pepper noise when `lights > 16`
+    /// or fog `lights > 8`), pre-culls out-of-cone/backfacing punctual lights, adapts soft shadow taps
+    /// by angular radius, and uses 4-tap IGN ray-traced AO.
+    pub low_noise_preview: bool,
+    /// Approximate one-tap shadows within pairs of stationary subpixel samples.
+    /// Only available for full-resolution offline realtime renders on Metal.
+    pub paired_shadows: bool,
+    /// Optional minimum tap count near spherical and spot emitters in paired
+    /// preview mode. Zero disables the override. The upper limit is 16.
+    pub near_shadow_samples: u32,
     pub seed: u32,
     pub strict: bool,
     pub include_collision_hulls: bool,
@@ -1412,6 +1440,10 @@ impl Default for RenderConfig {
             rt_render_scale: 1.0,
             rt_sharpen: 0.35,
             shadow_samples: 0,
+            all_light_shadows: false,
+            low_noise_preview: false,
+            paired_shadows: false,
+            near_shadow_samples: 0,
             seed: 42,
             strict: true,
             include_collision_hulls: false,

@@ -152,6 +152,27 @@ fn shader_cache_path(device_name: &str, msl_src: &str) -> Option<PathBuf> {
     Some(base.join(format!("metal_v1_{h:016x}.mtlarc")))
 }
 
+// Concurrent contexts can target the same on-disk binary archive. Keep the
+// driver's load and serialize calls separate. GPU work stays concurrent.
+static ARCHIVE_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn archive_staging_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    path.with_extension(format!("mtlarc.tmp.{}.{id}", std::process::id()))
+}
+
+#[test]
+fn archive_writers_have_distinct_sibling_paths() {
+    let dest = Path::new("cache/renderer.mtlarc");
+    let paths = std::thread::scope(|scope| {
+        let jobs: Vec<_> = (0..8).map(|_| scope.spawn(|| archive_staging_path(dest))).collect();
+        jobs.into_iter().map(|job| job.join().unwrap()).collect::<std::collections::HashSet<_>>()
+    });
+    assert_eq!(paths.len(), 8);
+    assert!(paths.iter().all(|p| p.parent() == dest.parent() && p != dest));
+}
+
 struct MetalBinaryArchive {
     raw: Id,
     path: PathBuf,
@@ -160,6 +181,7 @@ struct MetalBinaryArchive {
 
 impl MetalBinaryArchive {
     fn open(device: Id, path: PathBuf) -> Option<Self> {
+        let _io = ARCHIVE_IO.lock().unwrap_or_else(|e| e.into_inner());
         let _pool = AutoreleasePool::new();
         // SAFETY: Valid Obj-C classes and selectors on macOS 11+ Metal runtime.
         unsafe {
@@ -211,7 +233,8 @@ impl MetalBinaryArchive {
         if std::fs::create_dir_all(parent).is_err() {
             return;
         }
-        let tmp = self.path.with_extension(format!("mtlarc.tmp.{}", std::process::id()));
+        let _io = ARCHIVE_IO.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = archive_staging_path(&self.path);
         let _pool = AutoreleasePool::new();
         // SAFETY: Valid MTLBinaryArchive object and file NSURL.
         let ok = unsafe {
@@ -223,9 +246,7 @@ impl MetalBinaryArchive {
                 std::mem::transmute(objc_msgSend as *const c_void);
             ser(self.raw, sel("serializeToURL:error:"), url, &mut err) != 0
         };
-        if ok {
-            let _ = std::fs::rename(&tmp, &self.path);
-        } else {
+        if !ok || std::fs::rename(&tmp, &self.path).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
     }
@@ -282,6 +303,7 @@ impl MetalDevice {
         ibuf: &MetalBuffer,
         meshes: &[BlasMeshDesc],
         instances: &[TlasInstanceDesc],
+        prefer_fast_trace: bool,
         on_gpu_busy: F,
     ) -> Result<(MetalAccelerationStructure, T), String>
     where
@@ -331,7 +353,9 @@ impl MetalDevice {
                 let geom_arr = msg1_id(nsarray_cls, sel("arrayWithObject:"), geom_desc);
                 let accel_desc = msg0_id(prim_cls, sel("descriptor"));
                 msg1_void(accel_desc, sel("setGeometryDescriptors:"), geom_arr);
-                if m.tri_count >= 100_000 {
+                if !prefer_fast_trace && m.tri_count >= 100_000 {
+                    // Single-shot builds trade trace speed for faster one-off BVH build;
+                    // multi-frame resident mounts use default high-quality fast-trace BVHs.
                     // MTLAccelerationStructureUsagePreferFastBuild = (1 << 1)
                     set_usize(accel_desc, sel("setUsage:"), 1 << 1);
                 }
@@ -359,9 +383,16 @@ impl MetalDevice {
                 .iter()
                 .map(|inst| {
                     let c = inst.transform.cols;
-                    // MTLAccelerationStructureInstanceOptionDisableTriangleCulling = 1,
-                    // Opaque = 4, NonOpaque = 8
-                    let opts = 1u32 | if inst.opaque { 4u32 } else { 8u32 };
+                    // Orient front-facing winding consistently in world space:
+                    // MTLAccelerationStructureInstanceOptionTriangleFrontFacingWindingCounterClockwise = 2
+                    // (mirrored det < 0 flips local winding, so set bit 1).
+                    // Omit DisableTriangleCulling (= 1) so shaders can probe front-facing ties
+                    // while keeping default double-sided tracing via `triangle_cull_mode::none`.
+                    let det3 = c[0][0] * (c[1][1] * c[2][2] - c[1][2] * c[2][1])
+                        - c[1][0] * (c[0][1] * c[2][2] - c[0][2] * c[2][1])
+                        + c[2][0] * (c[0][1] * c[1][2] - c[0][2] * c[1][1]);
+                    let flip = if det3 < 0.0 { 2u32 } else { 0u32 };
+                    let opts = flip | if inst.opaque { 4u32 } else { 8u32 };
                     MetalInstanceDescriptor {
                         columns: [
                             [c[0][0], c[0][1], c[0][2]],
@@ -519,7 +550,11 @@ impl MetalDevice {
                 .iter()
                 .map(|inst| {
                     let c = inst.transform.cols;
-                    let opts = 1u32 | if inst.opaque { 4u32 } else { 8u32 };
+                    let det3 = c[0][0] * (c[1][1] * c[2][2] - c[1][2] * c[2][1])
+                        - c[1][0] * (c[0][1] * c[2][2] - c[0][2] * c[2][1])
+                        + c[2][0] * (c[0][1] * c[1][2] - c[0][2] * c[1][1]);
+                    let flip = if det3 < 0.0 { 2u32 } else { 0u32 };
+                    let opts = flip | if inst.opaque { 4u32 } else { 8u32 };
                     MetalInstanceDescriptor {
                         columns: [
                             [c[0][0], c[0][1], c[0][2]],
@@ -756,7 +791,11 @@ pub struct MetalLibrary {
 }
 
 impl Drop for MetalLibrary {
-    fn drop(&mut self) { unsafe { msg0_void(self.raw, sel("release")); } }
+    fn drop(&mut self) {
+        // Finish serializing while the associated library is still alive.
+        drop(self.archive.take());
+        unsafe { msg0_void(self.raw, sel("release")); }
+    }
 }
 
 pub struct MetalComputePipeline {

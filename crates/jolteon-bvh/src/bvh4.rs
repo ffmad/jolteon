@@ -156,6 +156,30 @@ impl WorldTri {
         (interp_n, uv, tan)
     }
 
+    /// Interpolate optional glTF `COLOR_0` linear RGBA vertex color (returns `[1, 1, 1, 1]` when absent).
+    #[inline]
+    pub fn interp_color(&self, scene: &Scene, u: f32, v: f32) -> [f32; 4] {
+        let obj = &scene.objects[self.obj_idx as usize];
+        let mesh = &scene.meshes[obj.mesh_idx];
+        if mesh.colors.is_empty() {
+            return [1.0, 1.0, 1.0, 1.0];
+        }
+        let [i0, i1, i2] = mesh.indices[self.local_tri_idx as usize];
+        let (i0, i1, i2) = (i0 as usize, i1 as usize, i2 as usize);
+        match (mesh.colors.get(i0), mesh.colors.get(i1), mesh.colors.get(i2)) {
+            (Some(&c0), Some(&c1), Some(&c2)) => {
+                let wb = (1.0 - u - v).max(0.0);
+                [
+                    (c0[0] * wb + c1[0] * u + c2[0] * v).clamp(0.0, 1.0),
+                    (c0[1] * wb + c1[1] * u + c2[1] * v).clamp(0.0, 1.0),
+                    (c0[2] * wb + c1[2] * u + c2[2] * v).clamp(0.0, 1.0),
+                    (c0[3] * wb + c1[3] * u + c2[3] * v).clamp(0.0, 1.0),
+                ]
+            }
+            _ => [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+
     /// Fetch per-vertex world normals, UVs, and world tangents (used by GPU upload).
     #[inline]
     pub fn vertex_attrs(&self, scene: &Scene) -> ([Vec3; 3], [Vec2; 3], [[f32; 4]; 3]) {

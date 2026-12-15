@@ -26,7 +26,7 @@ pub fn passes_alpha_mask(scene: &Scene, tri: &WorldTri, u: f32, v: f32) -> bool 
     }
     let uv = tri.interp_uv(scene, u, v);
     let uv_x = mat.textures.uv_transform.apply([uv.x, uv.y]);
-    let mut alpha = mat.pbr.opacity;
+    let mut alpha = mat.pbr.opacity * tri.interp_color(scene, u, v)[3];
     if let Some(ti) = mat.textures.base_color {
         if let Some(tex) = scene.textures.get(ti as usize) {
             alpha *= tex.sample_alpha_nearest(uv_x[0], uv_x[1]);
@@ -527,8 +527,24 @@ impl SurfacePoint {
         uv: Vec2,
         front_face: bool,
     ) -> Self {
+        Self::resolve_colored(mat, textures, pos, geom_n, interp_n, tangent, uv, [1.0; 4], front_face)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn resolve_colored(
+        mat: &Material,
+        textures: &[Texture2D],
+        pos: Vec3,
+        geom_n: Vec3,
+        interp_n: Vec3,
+        tangent: [f32; 4],
+        uv: Vec2,
+        vertex_color: [f32; 4],
+        front_face: bool,
+    ) -> Self {
         Self::resolve_mode(
-            None, 0, 0, mat, textures, pos, geom_n, interp_n, tangent, uv, front_face, false, None, 0.0,
+            None, 0, 0, mat, textures, pos, geom_n, interp_n, tangent, uv, vertex_color, front_face, false, None, 0.0,
         )
     }
 
@@ -547,6 +563,27 @@ impl SurfacePoint {
         uv: Vec2,
         front_face: bool,
     ) -> Self {
+        Self::resolve_with_bvh_colored(
+            scene, bvh, obj_idx, bounce, mat, pos, geom_n, interp_n, tangent, uv, [1.0; 4], front_face,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn resolve_with_bvh_colored(
+        scene: &Scene,
+        bvh: &SceneBvh,
+        obj_idx: u32,
+        bounce: u32,
+        mat: &Material,
+        pos: Vec3,
+        geom_n: Vec3,
+        interp_n: Vec3,
+        tangent: [f32; 4],
+        uv: Vec2,
+        vertex_color: [f32; 4],
+        front_face: bool,
+    ) -> Self {
         Self::resolve_mode(
             Some((scene, bvh)),
             obj_idx,
@@ -558,6 +595,7 @@ impl SurfacePoint {
             interp_n,
             tangent,
             uv,
+            vertex_color,
             front_face,
             false,
             None,
@@ -583,6 +621,29 @@ impl SurfacePoint {
         probe_cache: Option<&mut PrimaryProbeCache>,
         probe_phi: f32,
     ) -> Self {
+        Self::resolve_with_bvh_cached_colored(
+            scene, bvh, obj_idx, bounce, mat, pos, geom_n, interp_n, tangent, uv, [1.0; 4], front_face, probe_cache, probe_phi,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn resolve_with_bvh_cached_colored(
+        scene: &Scene,
+        bvh: &SceneBvh,
+        obj_idx: u32,
+        bounce: u32,
+        mat: &Material,
+        pos: Vec3,
+        geom_n: Vec3,
+        interp_n: Vec3,
+        tangent: [f32; 4],
+        uv: Vec2,
+        vertex_color: [f32; 4],
+        front_face: bool,
+        probe_cache: Option<&mut PrimaryProbeCache>,
+        probe_phi: f32,
+    ) -> Self {
         Self::resolve_mode(
             Some((scene, bvh)),
             obj_idx,
@@ -594,6 +655,7 @@ impl SurfacePoint {
             interp_n,
             tangent,
             uv,
+            vertex_color,
             front_face,
             false,
             probe_cache,
@@ -613,8 +675,24 @@ impl SurfacePoint {
         uv: Vec2,
         front_face: bool,
     ) -> Self {
+        Self::resolve_realtime_colored(mat, textures, pos, geom_n, interp_n, tangent, uv, [1.0; 4], front_face)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn resolve_realtime_colored(
+        mat: &Material,
+        textures: &[Texture2D],
+        pos: Vec3,
+        geom_n: Vec3,
+        interp_n: Vec3,
+        tangent: [f32; 4],
+        uv: Vec2,
+        vertex_color: [f32; 4],
+        front_face: bool,
+    ) -> Self {
         Self::resolve_mode(
-            None, 0, 0, mat, textures, pos, geom_n, interp_n, tangent, uv, front_face, true, None, 0.0,
+            None, 0, 0, mat, textures, pos, geom_n, interp_n, tangent, uv, vertex_color, front_face, true, None, 0.0,
         )
     }
 
@@ -631,6 +709,7 @@ impl SurfacePoint {
         interp_n: Vec3,
         tangent: [f32; 4],
         uv: Vec2,
+        vertex_color: [f32; 4],
         front_face: bool,
         fast_rt: bool,
         mut probe_cache: Option<&mut PrimaryProbeCache>,
@@ -641,8 +720,10 @@ impl SurfacePoint {
         let uv_arr = mat.textures.uv_transform.apply([uv.x, uv.y]);
         let uv_x = Vec2::new(uv_arr[0], uv_arr[1]);
 
-        let mut base_color = Vec3::from_array(p.base_color) * p.base_weight;
-        let mut opacity = p.opacity;
+        let mut base_color = Vec3::from_array(p.base_color)
+            * p.base_weight
+            * Vec3::new(vertex_color[0], vertex_color[1], vertex_color[2]);
+        let mut opacity = p.opacity * vertex_color[3];
         if let Some(ti) = mat.textures.base_color {
             if let Some(tex) = textures.get(ti as usize) {
                 let s = sample_tex_mapped(tex, mapping, uv_x, pos, geom_n, fast_rt);

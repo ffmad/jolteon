@@ -5,6 +5,11 @@
 mod batch_worker;
 mod eval_worker;
 
+use jolteon_cpu::basis::{
+    render_light_basis, write_light_basis_outputs, LightBasisOutput, LIGHT_BASIS_LINEARITY_TOLERANCE,
+};
+#[cfg(feature = "gpu")]
+use jolteon_cpu::basis::{prepare_basis_config, render_light_basis_with};
 use jolteon_cpu::encode::{encode_openexr, encode_png_rgba};
 use jolteon_cpu::{render_contact_sheet, render_realtime_step, render_scene, render_scene_with_history, RenderOutput};
 use jolteon_dsl::{gbnf_grammar, spec_text, Session};
@@ -111,6 +116,52 @@ fn dispatch_contact_sheet(scene: &Scene, cfg: &RenderConfig, kind: &str, backend
     render_contact_sheet(scene, cfg, kind)
 }
 
+fn dispatch_render_light_basis(
+    scene: &Scene,
+    cfg: &RenderConfig,
+    backend: BackendPref,
+) -> Result<LightBasisOutput, String> {
+    #[cfg(feature = "gpu")]
+    if backend != BackendPref::Cpu {
+        let basis_cfg = prepare_basis_config(cfg);
+        let result = jolteon_gpu::GpuContext::new().and_then(|ctx| {
+            ctx.warm_pipelines(&basis_cfg);
+            let mut uploaded: Option<jolteon_gpu::GpuUploadedScene> = None;
+            render_light_basis_with(scene, &basis_cfg, None, |pass_scene, pass_env, pass_cfg, mats_dirty| {
+                if uploaded.is_none() || mats_dirty {
+                    uploaded = Some(jolteon_gpu::GpuUploadedScene::upload_scene_dynamic(
+                        &ctx,
+                        pass_scene,
+                        pass_env,
+                        pass_cfg.include_collision_hulls,
+                        pass_cfg.lod_level,
+                    )?);
+                } else if let Some(gpu) = uploaded.as_mut() {
+                    gpu.update_env(&ctx, pass_scene, pass_env)?;
+                    gpu.update_lights(&ctx, pass_scene)?;
+                }
+                jolteon_gpu::render_uploaded_scene_gpu(
+                    &ctx,
+                    uploaded.as_ref().unwrap(),
+                    pass_scene,
+                    pass_cfg,
+                )
+            })
+        });
+        match result {
+            Err(e) if backend == BackendPref::Auto => {
+                eprintln!("WARN [gpu]: {e}; rendering light basis on CPU");
+            }
+            result => return result,
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    if backend == BackendPref::Gpu {
+        return Err("GPU backend requires --features gpu".into());
+    }
+    render_light_basis(scene, cfg)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
@@ -197,6 +248,7 @@ Render options:
   --out path.png           Write PNG render
   --exr path.exr           Write linear multi-AOV + Cryptomatte OpenEXR 2.0
   --sheet turn6|4view      Write 1-call contact sheet PNG to --out
+  --render-basis DIR       Write isolated linear unit-light basis passes (EXR + 16-bit linear PNG + preview + mask + light_basis.json)
   --dump-aov DIR           Dump raw GPU pre-denoise/post-denoise AOV tensors for autoresearch
   --rr-weights FILE        Override embedded 1,416 B MetalRR KPCN fp16 weights at runtime
   --sr-weights FILE        Override embedded 552 B MetalSR controller fp16 weights at runtime"#
@@ -213,6 +265,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
     let mut out_png: Option<String> = None;
     let mut out_exr: Option<String> = None;
     let mut sheet_kind: Option<String> = None;
+    let mut render_basis_dir: Option<String> = None;
     let mut stdin_fmt = "glb".to_string();
     let mut env_name = String::new();
     let mut env_rot: Option<f32> = None;
@@ -318,6 +371,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
             "--out" | "-o" if i + 1 < args.len() => { i += 1; out_png = Some(args[i].clone()); }
             "--exr" if i + 1 < args.len() => { i += 1; out_exr = Some(args[i].clone()); }
             "--sheet" if i + 1 < args.len() => { i += 1; sheet_kind = Some(args[i].clone()); }
+            "--render-basis" if i + 1 < args.len() => { i += 1; render_basis_dir = Some(args[i].clone()); }
             "--dump-aov" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_DUMP_AOV", &args[i]); }
             "--rr-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_RR_WEIGHTS", &args[i]); }
             "--sr-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_SR_WEIGHTS", &args[i]); }
@@ -427,7 +481,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
         if let Some(n) = fstop { session.scene.camera.f_stop = n; }
         if let Some(m) = focus { session.scene.camera.focus_distance = m; }
 
-        if add_key_light && !authored_world && session.scene.lights.is_empty() && b.is_valid() {
+        if add_key_light && render_basis_dir.is_none() && !authored_world && session.scene.lights.is_empty() && b.is_valid() {
             let c = b.center();
             let dist = (b.extent().len() * 2.6).max(3.5);
             let key_pos = c + Vec3::new(0.62, -0.52, 0.58).normalize() * dist;
@@ -445,7 +499,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
     // Overlap GPU device + shader library initialization with scene loading & texture decoding,
     // moving `session.scene` with zero cloning across the channel.
     #[cfg(feature = "gpu")]
-    if backend != BackendPref::Cpu && turntable_bench == 0 && sheet_kind.is_none() {
+    if backend != BackendPref::Cpu && turntable_bench == 0 && sheet_kind.is_none() && render_basis_dir.is_none() {
         let prof = std::env::var_os("JOLTEON_PROFILE").is_some();
         let t_all = std::time::Instant::now();
         return std::thread::scope(|scope| {
@@ -527,6 +581,56 @@ fn cmd_render(args: &[String]) -> ExitCode {
     if let Err(code) = load_and_setup(&mut session) {
         return code;
     }
+
+    if let Some(ref basis_dir) = render_basis_dir {
+        let t0 = std::time::Instant::now();
+        let basis = match dispatch_render_light_basis(&session.scene, &session.config, backend) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("ERR [render-basis]: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let manifest_path = match write_light_basis_outputs(Path::new(basis_dir), &basis, &session.scene) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("ERR [render-basis]: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Some(ref p) = out_png {
+            let png = encode_png_rgba(basis.width, basis.height, &basis.combined.rgba8);
+            if let Err(e) = std::fs::write(p, png) {
+                eprintln!("ERR: write '{p}': {e}");
+                return ExitCode::from(1);
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "LIGHT_BASIS {}x{} passes={} linear_scale={:.3} max_err={:.6} rmse={:.6} png16_err={:.6} valid={} ms={:.1} manifest={}",
+            basis.width,
+            basis.height,
+            basis.passes.len(),
+            basis.linear_scale,
+            basis.linearity_check_max_err,
+            basis.linearity_check_rmse,
+            basis.png16_roundtrip_max_err,
+            basis.valid,
+            elapsed_ms,
+            manifest_path.display()
+        );
+        if cfg.strict && !basis.valid {
+            eprintln!(
+                "ERR [render-basis]: {}",
+                basis.validation_error.as_deref().unwrap_or_else(|| {
+                    "linearity check failed"
+                })
+            );
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let b = session.scene.hero_bounds(cfg.include_collision_hulls, cfg.lod_level);
     let aspect = cfg.width as f32 / cfg.height.max(1) as f32;
 
@@ -702,6 +806,7 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     let mut out_png: Option<String> = None;
     let mut out_exr: Option<String> = None;
     let mut sheet_kind: Option<String> = None;
+    let mut render_basis_dir: Option<String> = None;
     let mut script_path: Option<String> = None;
     let mut backend = BackendPref::default_for_build();
 
@@ -720,6 +825,7 @@ fn cmd_eval(args: &[String]) -> ExitCode {
             "--out" | "-o" if i + 1 < args.len() => { i += 1; out_png = Some(args[i].clone()); }
             "--exr" if i + 1 < args.len() => { i += 1; out_exr = Some(args[i].clone()); }
             "--sheet" if i + 1 < args.len() => { i += 1; sheet_kind = Some(args[i].clone()); }
+            "--render-basis" if i + 1 < args.len() => { i += 1; render_basis_dir = Some(args[i].clone()); }
             "--dump-aov" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_DUMP_AOV", &args[i]); }
             "--rr-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_RR_WEIGHTS", &args[i]); }
             "--sr-weights" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_SR_WEIGHTS", &args[i]); }
@@ -746,14 +852,57 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     };
 
     // Constant-memory (<32 MB) streaming PNG path for >2MP CPU eval scripts (e.g. 4K)
-    if backend == BackendPref::Cpu && out_png.is_some() && out_exr.is_none() && sheet_kind.is_none() {
+    if backend == BackendPref::Cpu && out_png.is_some() && out_exr.is_none() && sheet_kind.is_none() && render_basis_dir.is_none() {
         let p = out_png.as_ref().unwrap();
         let res = match session.eval_to_png_auto(&code, strict, Path::new(p)) {
             Ok(r) => r,
             Err(e) => { eprintln!("ERR: {e}"); return ExitCode::from(1); }
         };
+        for warn in &session.warnings {
+            eprintln!("WARN [eval]: {warn}");
+        }
         print!("{}", res.summary);
         return if !res.rendered || (!res.ok && strict) { ExitCode::from(1) } else { ExitCode::SUCCESS };
+    }
+
+    if let Some(ref basis_dir) = render_basis_dir {
+        let mut basis_err: Option<String> = None;
+        let res = session.try_eval_with(&code, false, |scene, cfg, _| {
+            let t0 = std::time::Instant::now();
+            let basis = dispatch_render_light_basis(scene, cfg, backend)?;
+            let manifest_path = write_light_basis_outputs(Path::new(basis_dir), &basis, scene)?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "LIGHT_BASIS {}x{} passes={} linear_scale={:.3} max_err={:.6} rmse={:.6} png16_err={:.6} valid={} ms={:.1} manifest={}",
+                basis.width,
+                basis.height,
+                basis.passes.len(),
+                basis.linear_scale,
+                basis.linearity_check_max_err,
+                basis.linearity_check_rmse,
+                basis.png16_roundtrip_max_err,
+                basis.valid,
+                elapsed_ms,
+                manifest_path.display()
+            );
+            if strict && !basis.valid {
+                basis_err = Some(
+                    basis.validation_error.clone().unwrap_or_else(|| format!(
+                        "linearity check failed (max_err={:.6} > {:.6})",
+                        basis.linearity_check_max_err, LIGHT_BASIS_LINEARITY_TOLERANCE
+                    )),
+                );
+            }
+            Ok(basis.combined)
+        });
+        for warn in &session.warnings {
+            eprintln!("WARN [eval]: {warn}");
+        }
+        if let Some(err) = basis_err {
+            eprintln!("ERR [render-basis]: {err}");
+            return ExitCode::from(1);
+        }
+        return finish_eval(&mut session, res, false, out_png.as_deref(), out_exr.as_deref(), sheet_kind.as_deref());
     }
 
     // Overlap GPU device + shader library startup with scene loading on all GPU platforms,
@@ -792,6 +941,9 @@ fn cmd_eval(args: &[String]) -> ExitCode {
 
 fn finish_eval(session: &mut Session, res: jolteon_dsl::EvalResult, strict: bool,
                out_png: Option<&str>, out_exr: Option<&str>, sheet_kind: Option<&str>) -> ExitCode {
+    for warn in &session.warnings {
+        eprintln!("WARN [eval]: {warn}");
+    }
     if !res.rendered && res.summary.starts_with("ERR [gpu]:") {
         eprintln!("{}", res.summary);
         return ExitCode::from(1);

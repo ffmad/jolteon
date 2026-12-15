@@ -29,7 +29,7 @@ pub struct GpuVertex {
     /// `xyz = local position`, `w = uv.x`.
     pub pos_u: [f32; 4],
     /// `x = oct_snorm16x2(normal)`, `y = uv.y.to_bits()`, `z = oct_snorm16x2(tangent.xyz)`,
-    /// `w = tangent handedness flag (0 = +1.0, 1 = -1.0)`.
+    /// `w = bit0: tangent handedness (0=+1,1=-1) | bits1..7: linear A7 | bits8..31: sqrt-encoded RGB8`.
     pub attr: [u32; 4],
 }
 const _: () = assert!(std::mem::size_of::<GpuVertex>() == 32);
@@ -197,7 +197,7 @@ pub struct GpuFrameParams {
     pub shift_jit: [f32; 4],        // shift_x, shift_y, jit_px_x, jit_px_y
     pub dims_spp_bounces: [u32; 4], // width, height, spp, max_bounces
     pub flags_seed: [u32; 4],       // root_node/unused, num_lights, seed, frame_idx/row_offset
-    pub opts: [u32; 4],             // flags(bit0=trans,bit1=alpha,bit2=area_lights), transparent_bg, use_ortho, ortho_scale_bits
+    pub opts: [u32; 4],             // flags(bit0=trans,bit1=alpha,bit2=area_lights,bit3=all_lights_det,bit4=low_noise_preview), transparent_bg, use_ortho, ortho_scale_bits
     pub prev_pos_taa: [f32; 4],     // prev_cam_pos.xyz, taa_alpha (0 = disabled)
     pub prev_fwd_still: [f32; 4],   // prev_cam_fwd.xyz, is_still (1.0 or 0.0)
     pub prev_right_hw: [f32; 4],    // prev_cam_right.xyz, prev_half_w
@@ -685,11 +685,9 @@ pub fn pack_lights_only(scene: &Scene) -> (Vec<GpuLight>, bool) {
     (lights, has_area_lights)
 }
 
-/// Pack only environment header/pixels/CDFs for fast in-memory environment switching.
-pub fn pack_env_only(
-    scene: &Scene,
-    env: &BakedEnv,
-) -> (GpuEnvHeader, Vec<[f32; 4]>, Vec<f32>, Vec<f32>) {
+/// Pack only the 240-byte environment + world-volume (`fog`) header for sub-millisecond
+/// fog/atmosphere updates without re-uploading HDRI pixel or CDF buffers.
+pub fn pack_env_header_only(scene: &Scene, env: &BakedEnv) -> GpuEnvHeader {
     let mut sh_l2 = [[0.0f32; 4]; 9];
     for i in 0..9 {
         sh_l2[i] = [env.sh_l2[i].x, env.sh_l2[i].y, env.sh_l2[i].z, 0.0];
@@ -700,19 +698,9 @@ pub fn pack_env_only(
     let mip0_offset = env.pixels.len() as u32;
     let (mip0_w, mip0_h) = env.spec_mips.first().map_or((0, 0), |m| (m.0 as u32, m.1 as u32));
     let num_mips = env.spec_mips.len() as u32;
-    let total_mip_px: usize = env.spec_mips.iter().map(|m| m.2.len()).sum();
-    let mut env_pixels: Vec<[f32; 4]> = Vec::with_capacity(env.pixels.len() + total_mip_px);
-    for c in &env.pixels {
-        env_pixels.push([c.x, c.y, c.z, 0.0]);
-    }
-    for (_, _, mip_pix) in &env.spec_mips {
-        for c in mip_pix {
-            env_pixels.push([c.x, c.y, c.z, 0.0]);
-        }
-    }
     let vol = scene.volume;
     let vol_col = vol.clamped_color();
-    let env_header = GpuEnvHeader {
+    GpuEnvHeader {
         sh_l2,
         dims: [
             env.width as u32,
@@ -730,10 +718,51 @@ pub fn pack_env_only(
             vol.height_base,
         ],
         vol_emit: [vol.emission.x.max(0.0), vol.emission.y.max(0.0), vol.emission.z.max(0.0), 0.0],
-    };
+    }
+}
+
+/// Pack only environment header/pixels/CDFs for fast in-memory environment switching.
+pub fn pack_env_only(
+    scene: &Scene,
+    env: &BakedEnv,
+) -> (GpuEnvHeader, Vec<[f32; 4]>, Vec<f32>, Vec<f32>) {
+    let total_mip_px: usize = env.spec_mips.iter().map(|m| m.2.len()).sum();
+    let mut env_pixels: Vec<[f32; 4]> = Vec::with_capacity(env.pixels.len() + total_mip_px);
+    for c in &env.pixels {
+        env_pixels.push([c.x, c.y, c.z, 0.0]);
+    }
+    for (_, _, mip_pix) in &env.spec_mips {
+        for c in mip_pix {
+            env_pixels.push([c.x, c.y, c.z, 0.0]);
+        }
+    }
+    let env_header = pack_env_header_only(scene, env);
     let row_cdf = if env.row_cdf.is_empty() { vec![0.0] } else { env.row_cdf.clone() };
     let cond_cdf = if env.cond_cdf.is_empty() { vec![0.0] } else { env.cond_cdf.clone() };
     (env_header, env_pixels, row_cdf, cond_cdf)
+}
+
+#[inline]
+fn pack_vertex_color_and_tsign(color: Option<[f32; 4]>, t_sign: u32) -> u32 {
+    let s = t_sign & 1;
+    let Some(c) = color else {
+        return 0xFFFF_FFFE | s;
+    };
+    let r = (c[0].clamp(0.0, 1.0).sqrt() * 255.0 + 0.5) as u32;
+    let g = (c[1].clamp(0.0, 1.0).sqrt() * 255.0 + 0.5) as u32;
+    let b = (c[2].clamp(0.0, 1.0).sqrt() * 255.0 + 0.5) as u32;
+    let a = (c[3].clamp(0.0, 1.0) * 127.0 + 0.5) as u32;
+    s | ((a & 0x7F) << 1) | ((r & 0xFF) << 8) | ((g & 0xFF) << 16) | ((b & 0xFF) << 24)
+}
+
+/// A reflection reverses both triangle winding and tangent-frame handedness.
+/// Test the affine linear part once per chunk in f64 to handle extreme scales.
+fn reverses_orientation(m: Mat4) -> bool {
+    let [a, b, c, _] = m.cols.map(|col| col.map(f64::from));
+    let det = a[0] * (b[1] * c[2] - b[2] * c[1])
+        + a[1] * (b[2] * c[0] - b[0] * c[2])
+        + a[2] * (b[0] * c[1] - b[1] * c[0]);
+    det < 0.0
 }
 
 /// Fill unique local-space (instanced) and baked world-space (coalesced static) `GpuVertex`,
@@ -781,6 +810,7 @@ pub fn pack_unique_meshes_into(
         let has_n = mesh.normals.len() == mesh.positions.len();
         let has_uv = mesh.uvs.len() == mesh.positions.len();
         let has_t = mesh.tangents.len() == mesh.positions.len();
+        let has_c = mesh.colors.len() == mesh.positions.len();
         // SAFETY: Chunks partition `[0..plan.total_verts)` disjointly.
         let dst = unsafe {
             std::slice::from_raw_parts_mut((vp as *mut GpuVertex).add(ch.dst_offset), ch.count)
@@ -789,6 +819,7 @@ pub fn pack_unique_meshes_into(
             let obj = &scene.objects[oi];
             let xform = obj.transform;
             let inv = obj.inv_transform;
+            let mirrored = reverses_orientation(xform);
             for k in 0..ch.count {
                 let vi = ch.src_start + k;
                 let p = xform.transform_point(mesh.positions[vi]);
@@ -801,13 +832,14 @@ pub fn pack_unique_meshes_into(
                 let (t_oct, t_sign) = if has_t {
                     let tv = mesh.tangents[vi];
                     let wt = xform.transform_vector(Vec3::new(tv[0], tv[1], tv[2])).normalize();
-                    (oct_encode_snorm16x2(wt), u32::from(tv[3] < 0.0))
+                    (oct_encode_snorm16x2(wt), u32::from((tv[3] < 0.0) ^ mirrored))
                 } else {
                     (0, 0)
                 };
+                let w_packed = pack_vertex_color_and_tsign(if has_c { Some(mesh.colors[vi]) } else { None }, t_sign);
                 dst[k] = GpuVertex {
                     pos_u: [p.x, p.y, p.z, uv.x],
-                    attr: [n_oct, uv.y.to_bits(), t_oct, t_sign],
+                    attr: [n_oct, uv.y.to_bits(), t_oct, w_packed],
                 };
             }
         } else {
@@ -825,9 +857,10 @@ pub fn pack_unique_meshes_into(
                 } else {
                     (0, 0)
                 };
+                let w_packed = pack_vertex_color_and_tsign(if has_c { Some(mesh.colors[vi]) } else { None }, t_sign);
                 dst[k] = GpuVertex {
                     pos_u: [p.x, p.y, p.z, uv.x],
-                    attr: [n_oct, uv.y.to_bits(), t_oct, t_sign],
+                    attr: [n_oct, uv.y.to_bits(), t_oct, w_packed],
                 };
             }
         }
@@ -859,6 +892,8 @@ pub fn pack_unique_meshes_into(
         let max_v = s_desc.vert_count.saturating_sub(1) as u32;
         let v_base = s_desc.local_vert_base;
         let is_static = s_desc.static_obj_idx.is_some();
+        let mirrored = s_desc.static_obj_idx
+            .is_some_and(|oi| reverses_orientation(scene.objects[oi].transform));
         let oid_hi = s_desc.oid_slot << 16;
         let dst_tri_off = s_desc.tri_offset + ch.src_start;
         // SAFETY: Chunks partition `[0..plan.total_tris)` disjointly.
@@ -876,6 +911,8 @@ pub fn pack_unique_meshes_into(
         };
         let tris = &mesh.indices[ch.src_start..ch.src_start + ch.count];
         for (k, &[a, b, c]) in tris.iter().enumerate() {
+            // Match the inverse-transpose normals and preserve corner zero's tangent sign.
+            let (b, c) = if mirrored { (c, b) } else { (b, c) };
             idx_dst[k * 3] = v_base + a.min(max_v);
             idx_dst[k * 3 + 1] = v_base + b.min(max_v);
             idx_dst[k * 3 + 2] = v_base + c.min(max_v);
@@ -886,6 +923,68 @@ pub fn pack_unique_meshes_into(
             mat_dst[k] = if is_static { (mat & 0xFFFF) | oid_hi } else { mat };
         }
     });
+}
+
+#[test]
+fn static_pack_preserves_orientation() {
+    use jolteon_ir::{Mesh, SceneObject};
+
+    // Four unique meshes trigger static coalescing. Exercise an off-diagonal
+    // reflection, both tangent signs, and a double reflection (positive det).
+    let swap_xy = Mat4 {
+        cols: [
+            [0.0, 2.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 4.0, 0.0],
+            [7.0, 2.0, 1.0, 1.0],
+        ],
+    };
+    let cases = [
+        (Mat4::IDENTITY, 1.0, false),
+        (swap_xy, 1.0, true),
+        (Mat4::from_scale(Vec3::new(-2.0, 3.0, 4.0)), -1.0, true),
+        (Mat4::from_scale(Vec3::new(-2.0, -3.0, 4.0)), -1.0, false),
+    ];
+    let mut scene = Scene::default();
+    for (xform, sign, _) in cases {
+        let mesh = scene.add_mesh(Mesh {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y + Vec3::Z],
+            indices: vec![[0, 1, 2]],
+            tangents: vec![[1.0, 0.0, 0.0, sign]; 3],
+            ..Mesh::default()
+        });
+        let mut obj = SceneObject::new(mesh as u32 + 1, "triangle", mesh);
+        obj.set_transform(xform);
+        scene.objects.push(obj);
+    }
+
+    for bake in [true, false] {
+        let plan = plan_instanced_scene_opts(&scene, false, 0, bake);
+        assert_eq!(plan.meshes.len(), if bake { 1 } else { 4 });
+        let mut verts = [GpuVertex::default(); 12];
+        let mut indices = [0; 12];
+        let mut mats = [0; 4];
+        pack_unique_meshes_into(&scene, &plan, &mut verts, &mut indices, &mut mats);
+        for (i, (_, sign, reflected)) in cases.into_iter().enumerate() {
+            let flip = bake && reflected;
+            let base = if bake { i as u32 * 3 } else { 0 };
+            let corners = if flip { [0, 2, 1] } else { [0, 1, 2] };
+            assert_eq!(indices[i * 3..i * 3 + 3], corners.map(|v| v + base));
+            let tri = &verts[i * 3..i * 3 + 3];
+            let [a, b, c] = corners.map(|v| {
+                let [x, y, z, _] = tri[v as usize].pos_u;
+                Vec3::new(x, y, z)
+            });
+            let normal = (b - a).cross(c - a).normalize();
+            let tangent = (if flip { c - a } else { b - a }).normalize();
+            for v in tri {
+                assert_eq!(v.attr[0], oct_encode_snorm16x2(normal));
+                assert_eq!(v.attr[2], oct_encode_snorm16x2(tangent));
+                assert_eq!(v.attr[3] & 1, u32::from((sign < 0.0) ^ flip));
+            }
+            assert_eq!(mats[i] >> 16, if bake { i as u32 + 1 } else { 0 });
+        }
+    }
 }
 
 /// Precomputed flat RGBA8 texture heap layout for zero-copy GPU upload.
@@ -1348,7 +1447,9 @@ pub fn build_frame_params(
         opts: [
             u32::from(has_transmissive)
                 | (u32::from(has_alpha_mask) << 1)
-                | (u32::from(has_area_lights) << 2),
+                | (u32::from(has_area_lights) << 2)
+                | (u32::from(cfg.all_light_shadows) << 3)
+                | (u32::from(cfg.low_noise_preview) << 4),
             u32::from(cfg.transparent_bg),
             use_ortho,
             ortho_scale.to_bits(),

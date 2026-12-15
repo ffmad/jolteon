@@ -486,7 +486,8 @@ impl Ray {
     pub fn at(self, t: f32) -> Vec3 { self.origin + self.dir * t }
 }
 
-/// IEEE-754 `f32` -> `f16` bit-twiddle (for OpenEXR / compact LUTs, zero external deps).
+/// IEEE-754 binary32 (`f32`) -> binary16 (`f16`) round-to-nearest, ties-to-even
+/// (for OpenEXR / compact LUTs, zero external deps).
 #[inline(always)]
 pub fn f32_to_f16(v: f32) -> u16 {
     let bits = v.to_bits();
@@ -494,18 +495,40 @@ pub fn f32_to_f16(v: f32) -> u16 {
     let exp = ((bits >> 23) & 0xFF) as i32;
     let mant = bits & 0x007F_FFFF;
     if exp == 255 {
-        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+        return if mant == 0 {
+            sign | 0x7C00
+        } else {
+            sign | 0x7E00 | ((mant >> 13) as u16)
+        };
     }
     let new_exp = exp - 127 + 15;
     if new_exp >= 31 {
         return sign | 0x7C00;
     }
     if new_exp <= 0 {
-        if new_exp < -10 { return sign; }
-        let m = (mant | 0x0080_0000) >> (1 - new_exp);
-        return sign | ((m + 0x0000_1000) >> 13) as u16;
+        if new_exp < -10 {
+            return sign;
+        }
+        let sig = mant | 0x0080_0000;
+        let shift = (14 - new_exp) as u32;
+        let half = 1u32 << (shift - 1);
+        let mask = (1u32 << shift) - 1;
+        let rem = sig & mask;
+        let mut h_mant = sig >> shift;
+        if rem > half || (rem == half && (h_mant & 1) != 0) {
+            h_mant += 1;
+        }
+        // Carry to 0x0400 produces exact min-normal 2^-14 (exp=1, mant=0).
+        return sign | (h_mant as u16);
     }
-    sign | ((new_exp as u16) << 10) | ((mant + 0x0000_1000) >> 13) as u16
+    let rem = mant & 0x1FFF;
+    let mut h_mant = mant >> 13;
+    if rem > 0x1000 || (rem == 0x1000 && (h_mant & 1) != 0) {
+        h_mant += 1;
+    }
+    // Use addition (not bitwise OR) so mantissa carry (`h_mant == 0x0400`) increments `new_exp`
+    // cleanly and `new_exp == 30` carrying to `31` produces ±Inf (`0x7C00`).
+    sign | (((new_exp as u16) << 10) + (h_mant as u16))
 }
 
 /// IEEE-754 `f16` -> `f32`.
@@ -617,4 +640,68 @@ pub fn cryptomatte_hash_f32(name: &str) -> (u32, f32) {
         h1
     };
     (h1, f32::from_bits(f_bits))
+}
+
+#[cfg(test)]
+mod f16_tests {
+    use super::{f16_to_f32, f32_to_f16};
+
+    #[test]
+    fn f32_to_f16_roundtrips_every_finite_binary16_code() {
+        for code in 0u16..=u16::MAX {
+            let exp = (code >> 10) & 0x1F;
+            let mant = code & 0x03FF;
+            if exp == 31 && mant != 0 {
+                // NaN -> must stay NaN.
+                let out = f32_to_f16(f16_to_f32(code));
+                assert_eq!((out >> 10) & 0x1F, 31, "NaN lost exp for {code:#06x}");
+                assert_ne!(out & 0x03FF, 0, "NaN turned into Inf for {code:#06x}");
+                continue;
+            }
+            let f = f16_to_f32(code);
+            let rt = f32_to_f16(f);
+            assert_eq!(rt, code, "f16 roundtrip mismatch for {code:#06x} (f={f}) -> {rt:#06x}");
+        }
+    }
+
+    #[test]
+    fn f32_to_f16_carries_across_every_exponent_boundary_and_subnormal_edge() {
+        // Exact sweep on both sides of every normal power of two (2^-14 ..= 2^15), both signs.
+        for exp in -14i32..=15 {
+            let exact = 2.0f32.powi(exp);
+            for sign in [1.0f32, -1.0f32] {
+                let s_exact = sign * exact;
+                // Slightly below power of two (within < 0.25 ULP of the preceding binade) -> must carry up.
+                let just_below = s_exact * (1.0 - 1.0 / 8192.0);
+                let got_below = f16_to_f32(f32_to_f16(just_below));
+                assert_eq!(
+                    got_below, s_exact,
+                    "carry-up failed for {just_below} (expected {s_exact}, got {got_below})"
+                );
+                // Slightly above power of two -> must round down to exact power of two.
+                let just_above = s_exact * (1.0 + 1.0 / 8192.0);
+                let got_above = f16_to_f32(f32_to_f16(just_above));
+                assert_eq!(
+                    got_above, s_exact,
+                    "round-down failed for {just_above} (expected {s_exact}, got {got_above})"
+                );
+            }
+        }
+        // Specific regression reported: 7.99902344 -> 0x4800 (8.0), NOT 0x4400 (4.0).
+        assert_eq!(f32_to_f16(8.0 * (1.0 - 1.0 / 8192.0)), 0x4800);
+        // Subnormal -> min normal carry: 2^-14 - 2^-25 is exact tie between 0x03FF (odd) and 0x0400 (even).
+        let min_norm = 2.0f32.powi(-14);
+        let sub_tie = min_norm - 2.0f32.powi(-25);
+        assert_eq!(f32_to_f16(sub_tie), 0x0400);
+        assert_eq!(f32_to_f16(-sub_tie), 0x8400);
+        // Halfway between 0 and min subnormal 2^-24 ties to even (0x0000); strictly above rounds to 0x0001.
+        let half_min_sub = 2.0f32.powi(-25);
+        assert_eq!(f32_to_f16(half_min_sub), 0x0000);
+        assert_eq!(f32_to_f16(half_min_sub * 1.001), 0x0001);
+        assert_eq!(f32_to_f16(-half_min_sub * 1.001), 0x8001);
+        // Max finite f16 = 65504 (0x7BFF); 65519 stays finite, 65520 ties to even (+Inf 0x7C00).
+        assert_eq!(f32_to_f16(65519.0), 0x7BFF);
+        assert_eq!(f32_to_f16(65520.0), 0x7C00);
+        assert_eq!(f32_to_f16(-65520.0), 0xFC00);
+    }
 }

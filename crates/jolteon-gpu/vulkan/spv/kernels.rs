@@ -4,7 +4,7 @@ pub(super) fn lookup(name: &str) -> Option<(&'static [u8], usize, bool)> {
     match name {
         "kernel_realtime" => Some((include_bytes!("kernel_realtime.spv"), 18, true)),
         "kernel_shadow_denoise" => Some((include_bytes!("kernel_shadow_denoise.spv"), 7, false)),
-        "kernel_pathtrace" => Some((include_bytes!("kernel_pathtrace.spv"), 22, true)),
+        "kernel_pathtrace" => Some((include_bytes!("kernel_pathtrace.spv"), 23, true)),
         "kernel_tonemap_cas" => Some((include_bytes!("kernel_tonemap_cas.spv"), 4, false)),
         "kernel_sr_analysis" => Some((include_bytes!("kernel_sr_analysis.spv"), 10, false)),
         "kernel_sr_resolve" => Some((include_bytes!("kernel_sr_resolve.spv"), 10, false)),

@@ -1433,8 +1433,9 @@ fn trace_path_band(
         let geom_n = tri.geom_normal();
         let front = ray.dir.dot(geom_n) <= 0.0;
         let mat = &scene.materials[tri.mat_idx as usize];
-        let mut sp = SurfacePoint::resolve_with_bvh_cached(
-            scene, bvh, tri.obj_idx, bounce, mat, pos, geom_n, interp_n, tan, uv, front,
+        let vcol = tri.interp_color(scene, hit.u, hit.v);
+        let mut sp = SurfacePoint::resolve_with_bvh_cached_colored(
+            scene, bvh, tri.obj_idx, bounce, mat, pos, geom_n, interp_n, tan, uv, vcol, front,
             if bounce == 0 { probe_cache.as_deref_mut() } else { None },
             probe_phi,
         );

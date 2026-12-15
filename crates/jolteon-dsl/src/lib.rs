@@ -100,6 +100,8 @@ pub struct Session {
     pub base_dir: Option<std::path::PathBuf>,
     /// `incident()` readings taken by the script being evaluated, appended to its summary.
     meter_notes: Vec<String>,
+    /// Explicit parameter-clamping or evaluation warnings emitted during the latest eval.
+    pub warnings: Vec<String>,
 }
 
 fn scene_geom_fingerprint(scene: &Scene, cfg: &RenderConfig) -> u64 {
@@ -193,6 +195,7 @@ impl Session {
             last_render: None,
             last_probe_summary: None,
             meter_notes: Vec::new(),
+            warnings: Vec::new(),
             temporal: TemporalHistory::new(),
             cached_bvh: None,
             cached_env: None,
@@ -233,12 +236,17 @@ impl Session {
         e
     }
 
-    /// Append this eval's `incident()` readings to its summary.
+    /// Append this eval's `incident()` readings and warnings to its summary.
     fn with_meters(&mut self, summary: String) -> String {
-        if self.meter_notes.is_empty() {
+        if self.meter_notes.is_empty() && self.warnings.is_empty() {
             return summary;
         }
         let mut s = summary.trim_end().to_string();
+        for warn in &self.warnings {
+            s.push('\n');
+            s.push_str("WARN: ");
+            s.push_str(warn);
+        }
         for note in self.meter_notes.drain(..) {
             s.push('\n');
             s.push_str(&note);
@@ -342,6 +350,7 @@ impl Session {
         self.history.push(prev.clone());
         self.config.strict = strict;
         self.meter_notes.clear();
+        self.warnings.clear();
 
         let statements = merge_multiline_statements(code);
         let mut did_render = false;
@@ -442,6 +451,7 @@ impl Session {
     fn probe_script(&mut self, code: &str, strict: bool, preload: Option<&std::path::Path>) -> Result<EvalResult, String> {
         self.config.strict = strict;
         self.meter_notes.clear();
+        self.warnings.clear();
         let mut did_render = false;
         for stmt in merge_multiline_statements(code) {
             self.exec_stmt(&stmt, &mut did_render, preload).map_err(|e| format!("ERR [dsl] {e}"))?;
@@ -469,6 +479,7 @@ impl Session {
         self.history.push(prev.clone());
         self.config.strict = strict;
         self.meter_notes.clear();
+        self.warnings.clear();
 
         let statements = merge_multiline_statements(code);
         let mut did_render = false;
@@ -541,6 +552,7 @@ impl Session {
         self.history.push(prev.clone());
         self.config.strict = strict;
         self.meter_notes.clear();
+        self.warnings.clear();
 
         let statements = merge_multiline_statements(code);
         let mut did_render = false;
@@ -1006,7 +1018,14 @@ impl Session {
                 if spec.parts.is_empty() && spec.tags.is_empty() && spec.lineages.is_empty() {
                     return Err("focus() needs parts=, tags= or lineage= (or focus(off))".into());
                 }
-                if let Some(c) = args.f32_kw("context_spp") { spec.context_spp = (c as u32).clamp(1, 4096); }
+                if let Some(c) = args.f32_kw("context_spp") {
+                    let req = c.max(0.0).round() as u32;
+                    let clamped = req.clamp(1, 4096);
+                    if clamped != req {
+                        self.warnings.push(format!("focus(context_spp={req}) capped to {clamped} (supported range 1..=4096)"));
+                    }
+                    spec.context_spp = clamped;
+                }
                 if let Some(d) = args.f32_kw("dilate") { spec.dilate = (d as u32).min(16); }
                 self.scene.focus = Some(spec);
                 Ok(PipeTarget::None)
@@ -1039,12 +1058,40 @@ impl Session {
                     };
                 }
                 if let Some(res) = args.vec2_kw("res") {
-                    self.config.width = (res[0] as u32).clamp(32, 4096);
-                    self.config.height = (res[1] as u32).clamp(32, 4096);
+                    let rw = res[0].max(0.0).round() as u32;
+                    let rh = res[1].max(0.0).round() as u32;
+                    let cw = rw.clamp(32, 4096);
+                    let ch = rh.clamp(32, 4096);
+                    if cw != rw || ch != rh {
+                        self.warnings.push(format!("render(res=({rw},{rh})) clamped to ({cw},{ch}) (supported range 32..=4096)"));
+                    }
+                    self.config.width = cw;
+                    self.config.height = ch;
                 }
-                if let Some(w) = args.f32_kw("w") { self.config.width = (w as u32).clamp(32, 4096); }
-                if let Some(h) = args.f32_kw("h") { self.config.height = (h as u32).clamp(32, 4096); }
-                if let Some(spp) = args.f32_kw("spp") { self.config.spp = (spp as u32).clamp(1, 4096); }
+                if let Some(w) = args.f32_kw("w") {
+                    let req = w.max(0.0).round() as u32;
+                    let clamped = req.clamp(32, 4096);
+                    if clamped != req {
+                        self.warnings.push(format!("render(w={req}) clamped to {clamped} (supported range 32..=4096)"));
+                    }
+                    self.config.width = clamped;
+                }
+                if let Some(h) = args.f32_kw("h") {
+                    let req = h.max(0.0).round() as u32;
+                    let clamped = req.clamp(32, 4096);
+                    if clamped != req {
+                        self.warnings.push(format!("render(h={req}) clamped to {clamped} (supported range 32..=4096)"));
+                    }
+                    self.config.height = clamped;
+                }
+                if let Some(spp) = args.f32_kw("spp") {
+                    let req = spp.max(0.0).round() as u32;
+                    let clamped = req.clamp(1, 4096);
+                    if clamped != req {
+                        self.warnings.push(format!("render(spp={req}) capped to {clamped} (supported range 1..=4096)"));
+                    }
+                    self.config.spp = clamped;
+                }
                 if let Some(a) = args.f32_kw("adaptive") { self.config.adaptive_threshold = a.max(0.0); }
                 if let Some(taa) = args.f32_kw("taa") { self.config.taa_frames = (taa as u32).clamp(1, 32); }
                 if let Some(ss) = args.f32_kw("shadow_samples") { self.config.shadow_samples = (ss as u32).clamp(1, 16); }

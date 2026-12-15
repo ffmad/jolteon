@@ -29,7 +29,51 @@ const CRC32_TABLE: [u32; 256] = {
     t
 };
 
+#[cfg(not(any(target_arch = "wasm32", all(target_arch = "aarch64", target_feature = "crc"))))]
+const CRC32_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [CRC32_TABLE; 8];
+    let mut t = 1usize;
+    while t < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    // The IEEE polynomial is required for PNG. CRC32C has a different polynomial.
+    #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+    let data = {
+        let mut words = data.chunks_exact(8);
+        for bytes in &mut words {
+            let word = u64::from_le_bytes(bytes.try_into().unwrap());
+            // SAFETY: cfg above requires the target CPU to support crc.
+            crc = unsafe { std::arch::aarch64::__crc32d(crc, word) };
+        }
+        words.remainder()
+    };
+    #[cfg(not(any(target_arch = "wasm32", all(target_arch = "aarch64", target_feature = "crc"))))]
+    let data = {
+        let mut chunks = data.chunks_exact(8);
+        for ch in &mut chunks {
+            let lo = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ crc;
+            let hi = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
+            crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+                ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+                ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+                ^ CRC32_TABLES[4][(lo >> 24) as usize]
+                ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+                ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+                ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+                ^ CRC32_TABLES[0][(hi >> 24) as usize];
+        }
+        chunks.remainder()
+    };
     for &b in data {
         crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize];
     }
@@ -43,7 +87,18 @@ fn crc32(data: &[u8]) -> u32 {
 fn adler32_update(mut s1: u32, mut s2: u32, data: &[u8]) -> (u32, u32) {
     const MOD: u32 = 65521;
     for chunk in data.chunks(5552) {
-        for &b in chunk {
+        let mut it = chunk.chunks_exact(8);
+        for c in &mut it {
+            s1 += c[0] as u32; s2 += s1;
+            s1 += c[1] as u32; s2 += s1;
+            s1 += c[2] as u32; s2 += s1;
+            s1 += c[3] as u32; s2 += s1;
+            s1 += c[4] as u32; s2 += s1;
+            s1 += c[5] as u32; s2 += s1;
+            s1 += c[6] as u32; s2 += s1;
+            s1 += c[7] as u32; s2 += s1;
+        }
+        for &b in it.remainder() {
             s1 += b as u32;
             s2 += s1;
         }
@@ -51,6 +106,16 @@ fn adler32_update(mut s1: u32, mut s2: u32, data: &[u8]) -> (u32, u32) {
         s2 %= MOD;
     }
     (s1, s2)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn adler32_combine_zero_init(s1_a: u32, s2_a: u32, r1_b: u32, r2_b: u32, len_b: usize) -> (u32, u32) {
+    const MOD: u64 = 65521;
+    let rem = (len_b as u64) % MOD;
+    let s1 = (s1_a as u64 + r1_b as u64) % MOD;
+    let s2 = (s2_a as u64 + rem * (s1_a as u64) + r2_b as u64) % MOD;
+    (s1 as u32, s2 as u32)
 }
 
 fn adler32(data: &[u8]) -> u32 {
@@ -162,17 +227,19 @@ fn emit_fixed_len_dist1(bw: &mut BitWriter, run: usize) {
 
 #[inline]
 fn compress_fixed_rle_slice(bw: &mut BitWriter, data: &[u8]) {
+    let len = data.len();
     let mut i = 0usize;
-    while i < data.len() {
+    while i < len {
         let b = data[i];
         emit_fixed_lit(bw, b as u32);
         i += 1;
-        // Count consecutive identical bytes (especially long Paeth zero-runs!)
-        let mut run = 0usize;
-        while i + run < data.len() && data[i + run] == b && run < 258 {
-            run += 1;
-        }
-        if run >= 3 {
+        // Fast check for >=3 repeated bytes (especially long Paeth zero-runs!) before looping.
+        if i + 2 < len && data[i] == b && data[i + 1] == b && data[i + 2] == b {
+            let max_run = (len - i).min(258);
+            let mut run = 3usize;
+            while run < max_run && data[i + run] == b {
+                run += 1;
+            }
             emit_fixed_len_dist1(bw, run);
             i += run;
         }
@@ -311,77 +378,307 @@ fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(&c.to_be_bytes());
 }
 
-/// Encode RGBA8 image to PNG bytes (zero dependencies, Paeth filtered + fast fixed-Huffman deflate).
-pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let w = width as usize;
-    let h = height as usize;
-    let stride = w * 4;
-    let mut filtered = Vec::with_capacity((stride + 1) * h);
-    let mut prev_row = vec![0u8; stride];
-    for y in 0..h {
-        let row = &rgba[y * stride..(y + 1) * stride];
-        filtered.push(4); // Filter type 4: Paeth
-        for x in 0..stride {
-            let a = if x >= 4 { row[x - 4] } else { 0 };
-            let b = prev_row[x];
-            let c = if x >= 4 { prev_row[x - 4] } else { 0 };
-            filtered.push(row[x].wrapping_sub(paeth(a, b, c)));
+/// Paeth reads the previous *source* row only. One row of overlap therefore suffices
+/// for an independent band, even for big-endian 16-bit samples.
+fn filter_band<const BPP: usize>(
+    rows: std::ops::Range<usize>,
+    stride: usize,
+    read: &impl Fn(usize, &mut [u8]),
+) -> Vec<u8> {
+    let mut prev = vec![0u8; stride];
+    let mut row = vec![0u8; stride];
+    if rows.start > 0 { read(rows.start - 1, &mut prev); }
+    let mut filtered = vec![0u8; rows.len() * (stride + 1)];
+    for (y, line) in rows.zip(filtered.chunks_exact_mut(stride + 1)) {
+        read(y, &mut row);
+        line[0] = 4;
+        let dst = &mut line[1..];
+        for x in 0..stride.min(BPP) {
+            dst[x] = row[x].wrapping_sub(prev[x]);
         }
-        prev_row.copy_from_slice(row);
+        for x in BPP..stride {
+            let p = paeth(row[x - BPP], prev[x], prev[x - BPP]);
+            dst[x] = row[x].wrapping_sub(p);
+        }
+        std::mem::swap(&mut row, &mut prev);
     }
+    filtered
+}
 
-    let compressed = zlib_compress_fast(&filtered);
+#[cfg(not(target_arch = "wasm32"))]
+fn deflate_bands<const BPP: usize>(
+    height: usize,
+    stride: usize,
+    read: &(impl Fn(usize, &mut [u8]) + Sync),
+) -> Vec<u8> {
+    // Use up to 32 bands and respect the renderer's JOLTEON_THREADS cap.
+    // Never split an RLE run. Each scanline starts with a Paeth tag (4), so only
+    // the preceding row's last filtered byte matters, even for a run over 258 bytes.
+    let step = (256 * 1024 / (stride + 1)).max(height.div_ceil(32)).max(1);
+    let serial = || zlib_compress_fast(&filter_band::<BPP>(0..height, stride, read));
+    if height <= step || stride == 0 {
+        return serial();
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let x = stride - 1;
+    let mut prev = vec![0; stride];
+    let mut row = vec![0; stride];
+    for end in step..height {
+        if end - start < step { continue; }
+        read(end - 1, &mut row);
+        if end > 1 { read(end - 2, &mut prev); }
+        let pred = if x < BPP { prev[x] } else { paeth(row[x - BPP], prev[x], prev[x - BPP]) };
+        if row[x].wrapping_sub(pred) != 4 {
+            ranges.push(start..end);
+            start = end;
+        }
+    }
+    if ranges.is_empty() { return serial(); }
+    ranges.push(start..height);
+
+    let parts: Vec<_> = ranges.iter().map(|_| std::sync::OnceLock::new()).collect();
+    crate::sampler::parallel_for_chunks(parts.len(), |k| {
+        parts[k].get_or_init(|| {
+            let filtered = filter_band::<BPP>(ranges[k].clone(), stride, read);
+            let mut part = BitWriter::new(filtered.len() / 2 + 64);
+            compress_fixed_rle_slice(&mut part, &filtered);
+            (part, adler32_update(0, 0, &filtered), filtered.len())
+        });
+    });
+    // Join unpadded bitstreams into a single final fixed-Huffman block. BitWriter
+    // spills complete LE words and keeps <32 pending bits in buf.
+    let cap = parts.iter().map(|v| v.get().unwrap().0.out.len() + 4).sum::<usize>();
+    let mut bw = BitWriter::new(cap + 8);
+    bw.out.extend_from_slice(&[0x78, 0x01]);
+    bw.write_bits(0b011, 3);
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for slot in parts {
+        let (part, (a, b), len) = slot.into_inner().unwrap();
+        for word in part.out.chunks_exact(4) {
+            bw.write_bits(u32::from_le_bytes(word.try_into().unwrap()), 32);
+        }
+        bw.write_bits(part.buf as u32, part.bits);
+        (s1, s2) = adler32_combine_zero_init(s1, s2, a, b, len);
+    }
+    bw.write_huff(0, 7);
+    let mut out = bw.finish();
+    out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+    out
+}
+
+fn encode_rows<const BPP: usize>(
+    width: u32, height: u32, depth: u8, color: u8, read: impl Fn(usize, &mut [u8]) + Sync,
+) -> Vec<u8> {
+    let stride = width as usize * BPP;
+    let h = height as usize;
+    #[cfg(target_arch = "wasm32")]
+    let compressed = zlib_compress_fast(&filter_band::<BPP>(0..h, stride, &read));
+    #[cfg(not(target_arch = "wasm32"))]
+    let compressed = deflate_bands::<BPP>(h, stride, &read);
     let mut png = Vec::with_capacity(compressed.len() + 64);
     png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(6); // RGBA
-    ihdr.push(0); // deflate
-    ihdr.push(0); // filter
-    ihdr.push(0); // non-interlaced
+    let mut ihdr = [0u8; 13];
+    ihdr[..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = depth;
+    ihdr[9] = color;
     write_png_chunk(&mut png, b"IHDR", &ihdr);
     write_png_chunk(&mut png, b"IDAT", &compressed);
     write_png_chunk(&mut png, b"IEND", &[]);
     png
 }
 
+/// Encode RGBA8 image to PNG bytes (zero dependencies, Paeth filtered + fast fixed-Huffman deflate).
+pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    encode_rows::<4>(width, height, 8, 6, |y, dst| {
+        let offset = y * dst.len();
+        dst.copy_from_slice(&rgba[offset..offset + dst.len()]);
+    })
+}
+
 /// Encode 8-bit grayscale image (e.g. subject foreground mask) to PNG bytes.
 pub fn encode_png_gray8(width: u32, height: u32, gray: &[u8]) -> Vec<u8> {
+    encode_rows::<1>(width, height, 8, 0, |y, dst| {
+        let offset = y * dst.len();
+        dst.copy_from_slice(&gray[offset..offset + dst.len()]);
+    })
+}
+
+/// Encode 16-bit big-endian grayscale image (`gray16.len() == width * height`) to RFC 2083 PNG bytes.
+/// Uses standard PNG color type 0 (Grayscale), bit depth 16, and 2-byte Paeth filtering (e.g., metric
+/// camera ray depth in centimetres: `0` for sky, `1..=65535` for `round(metres * 100)`).
+pub fn encode_png_gray16(width: u32, height: u32, gray16: &[u16]) -> Vec<u8> {
+    encode_rows::<2>(width, height, 16, 0, |y, dst| {
+        let n = dst.len() / 2;
+        for (pair, sample) in dst.chunks_exact_mut(2).zip(&gray16[y * n..(y + 1) * n]) {
+            pair.copy_from_slice(&sample.to_be_bytes());
+        }
+    })
+}
+
+/// Encode 16-bit big-endian RGB image (`rgb16.len() == width * height * 3`) to RFC 2083 PNG bytes.
+/// Uses standard PNG color type 2 (Truecolor RGB), bit depth 16, and 6-byte Paeth filtering so
+/// downstream crates (e.g. `image` in `bluedraft-engine`) decode linear HDR basis passes directly.
+pub fn encode_png_rgb16(width: u32, height: u32, rgb16: &[u16]) -> Vec<u8> {
+    encode_rows::<6>(width, height, 16, 2, |y, dst| {
+        let n = dst.len() / 2;
+        for (pair, sample) in dst.chunks_exact_mut(2).zip(&rgb16[y * n..(y + 1) * n]) {
+            pair.copy_from_slice(&sample.to_be_bytes());
+        }
+    })
+}
+
+/// Encode scene-referred linear RGB radiance (`RenderBuffers::beauty`) into a scaled 16-bit RGB PNG.
+/// Consumers reconstruct linear radiance via `rgb_linear = (u16 as f32 / 65535.0) * linear_scale`.
+pub fn encode_linear_beauty_png16(buf: &RenderBuffers, linear_scale: f32) -> Vec<u8> {
+    let inv_scale = if linear_scale > 1e-8 { 1.0 / linear_scale } else { 1.0 };
+    let mut rgb16 = Vec::with_capacity(buf.beauty.len() * 3);
+    for c in &buf.beauty {
+        let r = if c.x.is_finite() { (c.x.max(0.0) * inv_scale).clamp(0.0, 1.0) } else { 0.0 };
+        let g = if c.y.is_finite() { (c.y.max(0.0) * inv_scale).clamp(0.0, 1.0) } else { 0.0 };
+        let b = if c.z.is_finite() { (c.z.max(0.0) * inv_scale).clamp(0.0, 1.0) } else { 0.0 };
+        rgb16.push((r * 65535.0 + 0.5) as u16);
+        rgb16.push((g * 65535.0 + 0.5) as u16);
+        rgb16.push((b * 65535.0 + 0.5) as u16);
+    }
+    encode_png_rgb16(buf.width, buf.height, &rgb16)
+}
+
+/// Decode a 16-bit Grayscale PNG (`bit_depth == 16`, `color_type == 0`) to `(width, height, gray16)`.
+pub fn decode_png_gray16(bytes: &[u8]) -> Result<(u32, u32, Vec<u16>), String> {
+    if bytes.len() < 8 || &bytes[0..8] != &[137, 80, 78, 71, 13, 10, 26, 10] {
+        return Err("png16: invalid signature".into());
+    }
+    let mut pos = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut bit_depth = 0u8;
+    let mut color_type = 0u8;
+    let mut idat = Vec::new();
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        let tag = &bytes[pos + 4..pos + 8];
+        if pos + 12 + len > bytes.len() { break; }
+        let payload = &bytes[pos + 8..pos + 8 + len];
+        match tag {
+            b"IHDR" if len >= 13 => {
+                width = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                height = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                bit_depth = payload[8];
+                color_type = payload[9];
+            }
+            b"IDAT" => idat.extend_from_slice(payload),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos += 12 + len;
+    }
+    if width == 0 || height == 0 { return Err("png16: missing IHDR".into()); }
+    if bit_depth != 16 || color_type != 0 {
+        return Err(format!("png16: expected 16-bit Grayscale (depth=16, type=0), got depth={bit_depth} type={color_type}"));
+    }
     let w = width as usize;
     let h = height as usize;
-    let mut filtered = Vec::with_capacity((w + 1) * h);
-    let mut prev_row = vec![0u8; w];
+    let bpp = 2usize;
+    let stride = w * bpp;
+    let expected = h.saturating_mul(stride + 1);
+    let raw = zlib_decompress_with_capacity(&idat, expected)?;
+    if raw.len() < expected { return Err("png16: truncated scanlines".into()); }
+
+    let mut prev_row = vec![0u8; stride];
+    let mut curr_row = vec![0u8; stride];
+    let mut gray16 = Vec::with_capacity(w * h);
     for y in 0..h {
-        let row = &gray[y * w..(y + 1) * w];
-        filtered.push(4); // Filter type 4: Paeth
-        for x in 0..w {
-            let a = if x >= 1 { row[x - 1] } else { 0 };
+        let ftype = raw[y * (stride + 1)];
+        let src = &raw[y * (stride + 1) + 1..y * (stride + 1) + 1 + stride];
+        for x in 0..stride {
+            let a = if x >= bpp { curr_row[x - bpp] } else { 0 };
             let b = prev_row[x];
-            let c = if x >= 1 { prev_row[x - 1] } else { 0 };
-            filtered.push(row[x].wrapping_sub(paeth(a, b, c)));
+            let c = if x >= bpp { prev_row[x - bpp] } else { 0 };
+            curr_row[x] = match ftype {
+                0 => src[x],
+                1 => src[x].wrapping_add(a),
+                2 => src[x].wrapping_add(b),
+                3 => src[x].wrapping_add(((a as u16 + b as u16) >> 1) as u8),
+                4 => src[x].wrapping_add(paeth(a, b, c)),
+                _ => src[x],
+            };
         }
-        prev_row.copy_from_slice(row);
+        for px in curr_row.chunks_exact(2) {
+            gray16.push(u16::from_be_bytes([px[0], px[1]]));
+        }
+        std::mem::swap(&mut prev_row, &mut curr_row);
     }
+    Ok((width, height, gray16))
+}
 
-    let compressed = zlib_compress_fast(&filtered);
-    let mut png = Vec::with_capacity(compressed.len() + 64);
-    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+/// Decode a 16-bit Truecolor RGB PNG (`bit_depth == 16`, `color_type == 2`) to `(width, height, rgb16)`.
+pub fn decode_png_rgb16(bytes: &[u8]) -> Result<(u32, u32, Vec<u16>), String> {
+    if bytes.len() < 8 || &bytes[0..8] != &[137, 80, 78, 71, 13, 10, 26, 10] {
+        return Err("png16: invalid signature".into());
+    }
+    let mut pos = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut bit_depth = 0u8;
+    let mut color_type = 0u8;
+    let mut idat = Vec::new();
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        let tag = &bytes[pos + 4..pos + 8];
+        if pos + 12 + len > bytes.len() { break; }
+        let payload = &bytes[pos + 8..pos + 8 + len];
+        match tag {
+            b"IHDR" if len >= 13 => {
+                width = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                height = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                bit_depth = payload[8];
+                color_type = payload[9];
+            }
+            b"IDAT" => idat.extend_from_slice(payload),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos += 12 + len;
+    }
+    if width == 0 || height == 0 { return Err("png16: missing IHDR".into()); }
+    if bit_depth != 16 || color_type != 2 {
+        return Err(format!("png16: expected 16-bit RGB (depth=16, type=2), got depth={bit_depth} type={color_type}"));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let bpp = 6usize;
+    let stride = w * bpp;
+    let expected = h.saturating_mul(stride + 1);
+    let raw = zlib_decompress_with_capacity(&idat, expected)?;
+    if raw.len() < expected { return Err("png16: truncated scanlines".into()); }
 
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(0); // Grayscale
-    ihdr.push(0); // deflate
-    ihdr.push(0); // filter
-    ihdr.push(0); // non-interlaced
-    write_png_chunk(&mut png, b"IHDR", &ihdr);
-    write_png_chunk(&mut png, b"IDAT", &compressed);
-    write_png_chunk(&mut png, b"IEND", &[]);
-    png
+    let mut prev_row = vec![0u8; stride];
+    let mut curr_row = vec![0u8; stride];
+    let mut rgb16 = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        let ftype = raw[y * (stride + 1)];
+        let src = &raw[y * (stride + 1) + 1..y * (stride + 1) + 1 + stride];
+        for x in 0..stride {
+            let a = if x >= bpp { curr_row[x - bpp] } else { 0 };
+            let b = prev_row[x];
+            let c = if x >= bpp { prev_row[x - bpp] } else { 0 };
+            curr_row[x] = match ftype {
+                0 => src[x],
+                1 => src[x].wrapping_add(a),
+                2 => src[x].wrapping_add(b),
+                3 => src[x].wrapping_add(((a as u16 + b as u16) >> 1) as u8),
+                4 => src[x].wrapping_add(paeth(a, b, c)),
+                _ => src[x],
+            };
+        }
+        for pair in curr_row.chunks_exact(2) {
+            rgb16.push(u16::from_be_bytes([pair[0], pair[1]]));
+        }
+        core::mem::swap(&mut prev_row, &mut curr_row);
+    }
+    Ok((width, height, rgb16))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -914,6 +1211,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn png_crc32_matches_ieee_vector() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deflate_bands_preserve_serial_bytes_across_paeth_runs() {
+        fn check<const BPP: usize>(stride: usize, height: usize, input: &[u8]) {
+            let read = |y: usize, dst: &mut [u8]| {
+                dst.copy_from_slice(&input[y * stride..(y + 1) * stride]);
+            };
+            let filtered = filter_band::<BPP>(0..height, stride, &read);
+            let expected = zlib_compress_fast(&filtered);
+            let actual = deflate_bands::<BPP>(height, stride, &read);
+            assert!(expected == actual, "band seam at stride={stride} height={height}");
+        }
+        // A run of Paeth residual 4 crossing the row tag at row 256, including
+        // cases on both sides of the DEFLATE length limit and tiny final bands.
+        let (w, h) = (1023, 513);
+        for len in [1, 2, 3, 255, 257, 258, 259, 516] {
+            let mut raw = vec![0; w * h];
+            for i in 0..len {
+                raw[256 * w - len + i] = ((i + 1) * 4) as u8;
+            }
+            raw[256 * w] = 4;
+            raw[256 * w + 1] = 8;
+            check::<1>(w, h, &raw);
+        }
+        let raw: Vec<_> = (0..610_000u32)
+            .map(|i| i.wrapping_mul(2654435761).rotate_left(i % 13) as u8)
+            .collect();
+        check::<2>(794, 737, &raw);
+        check::<4>(1532, 396, &raw);
+        check::<6>(1506, 389, &raw);
+        check::<1>(1, 265_000, &raw);
+        check::<1>(1023, 256, &raw);
+    }
+
+    #[test]
     fn stream_png_encoder_roundtrip_bit_identical() {
         let w = 257u32;
         let h = 193u32;
@@ -947,5 +1283,39 @@ mod tests {
         let (dw, dh, decoded) = decode_png_rgba(&out).expect("stream PNG must decode cleanly");
         assert_eq!((dw, dh), (w, h));
         assert_eq!(decoded, rgba, "StreamPngEncoder must roundtrip bit-identically");
+    }
+
+    #[test]
+    fn png_rgb16_roundtrip_bit_identical() {
+        let w = 67u32;
+        let h = 53u32;
+        let mut rgb16 = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgb16.push(((x * 977 + y * 313) & 0xFFFF) as u16);
+                rgb16.push(((x * 131 + y * 1229) & 0xFFFF) as u16);
+                rgb16.push(if y < 10 { 0 } else { 65535u16.saturating_sub((x * 503) as u16) });
+            }
+        }
+        let png = encode_png_rgb16(w, h, &rgb16);
+        let (dw, dh, decoded) = decode_png_rgb16(&png).expect("16-bit RGB PNG must decode cleanly");
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(decoded, rgb16, "encode_png_rgb16 must roundtrip bit-identically");
+    }
+
+    #[test]
+    fn png_gray16_roundtrip_bit_identical() {
+        let w = 67u32;
+        let h = 53u32;
+        let mut gray16 = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                gray16.push(if y < 8 { 0 } else { ((x * 733 + y * 977) & 0xFFFF) as u16 });
+            }
+        }
+        let png = encode_png_gray16(w, h, &gray16);
+        let (dw, dh, decoded) = decode_png_gray16(&png).expect("16-bit Grayscale PNG must decode cleanly");
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(decoded, gray16, "encode_png_gray16 must roundtrip bit-identically");
     }
 }
