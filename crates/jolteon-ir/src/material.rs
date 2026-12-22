@@ -1108,7 +1108,7 @@ impl Material {
                 return Self::hair_melanin(name, 0.60, 0.76, Vec3::ONE, 0.26, 0.32, 2.5, 1.55, 0.20);
             }
             "hair_black" => {
-                return Self::hair_melanin(name, 0.96, 0.10, Vec3::ONE, 0.24, 0.30, 2.5, 1.55, 0.10);
+                return Self::hair_melanin(name, 0.985, 0.04, Vec3::ONE, 0.30, 0.34, 2.5, 1.55, 0.08);
             }
             "hair_silver" | "hair_grey" => {
                 return Self::hair_melanin(name, 0.06, 0.08, Vec3::ONE, 0.28, 0.34, 2.5, 1.55, 0.12);
@@ -1208,15 +1208,15 @@ impl Material {
                 // and forward-scattering random-walk dermis MFP (R=4.8mm, G=1.7mm, B=0.7mm).
                 p.base_color = [0.76, 0.48, 0.36];
                 p.specular_ior = 1.40;
-                p.specular_weight = 0.55;
-                p.specular_roughness = 0.48;
-                p.coat_weight = 0.10;
-                p.coat_roughness = 0.26;
+                p.specular_weight = 0.56;
+                p.specular_roughness = 0.50;
+                p.coat_weight = 0.12;
+                p.coat_roughness = 0.28;
                 p.coat_ior = 1.45;
                 p.coat_darkening = 0.0;
-                p.fuzz_weight = 0.15;
-                p.fuzz_color = [0.95, 0.85, 0.78];
-                p.fuzz_roughness = 0.65;
+                p.fuzz_weight = 0.22;
+                p.fuzz_color = [0.97, 0.88, 0.80];
+                p.fuzz_roughness = 0.56;
                 p.sss_weight = 1.0;
                 p.sss_radius = [0.0048, 0.0017, 0.0007];
                 p.sss_anisotropy = 0.75;

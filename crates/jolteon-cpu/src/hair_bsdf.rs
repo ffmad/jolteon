@@ -145,8 +145,14 @@ fn build_hair_frame(sp: &SurfacePoint, wo_w: Vec3) -> HairFrame {
     let cos_gamma_o = (1.0 - h * h).max(1e-6).sqrt();
 
     let eta = sp.ior.clamp(1.01, 2.5);
-    let bm = sp.roughness.clamp(0.05, 1.0);
-    let bn = sp.coat_roughness.clamp(0.05, 1.0);
+    let var = sp.coat_weight.clamp(0.0, 1.0);
+    let u_along = sp.uv.x.clamp(0.0, 1.0);
+    let r_seed = (sp.uv.y * 13.37 + 0.17).fract();
+    // Per-strand cuticle roughness jitter + subtle tip fraying (0 when var == 0 for white furnace)
+    let bm = (sp.roughness * (1.0 + (r_seed - 0.5) * 0.32 * var)
+        + 0.08 * u_along * u_along * var)
+        .clamp(0.05, 1.0);
+    let bn = (sp.coat_roughness * (1.0 + (r_seed - 0.5) * 0.24 * var)).clamp(0.05, 1.0);
     let alpha = sp.sss_anisotropy.clamp(-0.22, 0.22); // cuticle tilt in radians
 
     // Longitudinal variances v[0..3] (Chiang 2016 Eq. 7)
@@ -169,10 +175,13 @@ fn build_hair_frame(sp: &SurfacePoint, wo_w: Vec3) -> HairFrame {
     let cos_gamma_t = (1.0 - sin_gamma_t * sin_gamma_t).max(1e-6).sqrt();
     let gamma_t = sin_gamma_t.asin();
 
-    // Per-strand melanin variation modulated by `coat_weight` and `sp.uv.y` (`strand_seed`)
-    let var = sp.coat_weight.clamp(0.0, 1.0);
+    // Per-strand melanin variation + root-to-tip photobleaching + soft scalp-root absorption depth.
+    // Modulates `sigma_a` purely so `sigma_a == 0` (white furnace) remains 100% energy-conserving.
     let mel_jitter = if var > 1e-4 {
-        (1.0 + (sp.uv.y - 0.5) * 1.10 * var).max(0.15)
+        let root_t = (1.0 - (u_along / 0.18).clamp(0.0, 1.0)).powi(2);
+        let root_tip = (1.16 - 0.36 * u_along) * (1.0 + 0.55 * root_t);
+        let strand_j = 1.0 + (sp.uv.y - 0.5) * 1.10 * var;
+        (strand_j * (1.0 + (root_tip - 1.0) * var)).max(0.15)
     } else {
         1.0
     };

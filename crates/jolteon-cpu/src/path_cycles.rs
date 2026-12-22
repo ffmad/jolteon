@@ -30,7 +30,7 @@ fn hair_exit_origin(scene: &Scene, bvh: &SceneBvh, pos: Vec3, geom_n: Vec3, wi: 
         return pos + geom_n * 2e-4;
     }
     let o_in = pos - geom_n * 2e-5;
-    let r_exit = Ray::new(o_in, wi, 1e-6, 0.025);
+    let r_exit = Ray::new(o_in, wi, 1e-6, 0.25);
     if let Some(h) = bvh.intersect_closest(&r_exit) {
         let tri = &bvh.tris[h.tri_idx as usize];
         let mat = &scene.materials[tri.mat_idx as usize];

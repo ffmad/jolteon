@@ -27,6 +27,7 @@ constant bool FC_HAS_HAIR [[function_constant(11)]];
 constant bool FC_HAS_CAUSTICS [[function_constant(12)]];
 constant bool FC_HAS_LIGHT_LINK [[function_constant(13)]];
 constant bool FC_HAS_LIGHT_GROUPS [[function_constant(14)]];
+constant bool FC_HAS_CURVES [[function_constant(15)]];
 #else
 constant bool FC_HAS_FOG = true;
 constant bool FC_HAS_BLEND_OR_COLL = true;
@@ -43,6 +44,7 @@ constant bool FC_HAS_HAIR = true;
 constant bool FC_HAS_CAUSTICS = true;
 constant bool FC_HAS_LIGHT_LINK = true;
 constant bool FC_HAS_LIGHT_GROUPS = false;
+constant bool FC_HAS_CURVES = true;
 #endif
 
 struct Bvh4Node {
@@ -345,6 +347,14 @@ inline float3 decode_oct_u32(uint packed) {
     return normalize(float3(x, y, z));
 }
 
+inline float3 inst_xform_pos(GpuInstance inst, float3 p) {
+    return float3(
+        dot(inst.xform_r0.xyz, p) + inst.xform_r0.w,
+        dot(inst.xform_r1.xyz, p) + inst.xform_r1.w,
+        dot(inst.xform_r2.xyz, p) + inst.xform_r2.w
+    );
+}
+
 inline float3 inst_xform_dir(GpuInstance inst, float3 v) {
     return float3(dot(inst.xform_r0.xyz, v), dot(inst.xform_r1.xyz, v), dot(inst.xform_r2.xyz, v));
 }
@@ -561,7 +571,8 @@ inline bool hw_closest(
     float t_max,
     thread HitInfo& best,
     bool shadow_ray = false,
-    uint ray_mask = MASK_ALL_VISIBLE
+    uint ray_mask = MASK_ALL_VISIBLE,
+    bool allow_curves = false
 ) {
     ray r;
     r.origin = o;
@@ -570,31 +581,65 @@ inline bool hw_closest(
     r.max_distance = t_max;
 
     uint mask = shadow_ray ? (ray_mask & MASK_ALL_SHADOW) : ray_mask;
-    intersector<triangle_data, instancing> inter;
-    inter.assume_geometry_type(geometry_type::triangle);
-    inter.force_opacity(forced_opacity::opaque);
-    inter.set_triangle_cull_mode(triangle_cull_mode::none);
-
     int steps = has_alpha_mask ? 8 : 1;
     bool hit_any = false;
     bool hit_front = true;
-    for (int s = 0; s < steps; ++s) {
-        auto res = inter.intersect(r, accel, mask);
-        if (res.type != intersection_type::triangle) {
-            break;
+    if (allow_curves) {
+        intersector<triangle_data, curve_data, instancing> inter;
+        inter.assume_geometry_type(geometry_type::all);
+        inter.force_opacity(forced_opacity::opaque);
+        inter.set_triangle_cull_mode(triangle_cull_mode::none);
+        for (int s = 0; s < steps; ++s) {
+            auto res = inter.intersect(r, accel, mask);
+            if (res.type == intersection_type::curve) {
+                best.t = res.distance;
+                best.u = res.curve_parameter;
+                best.v = -1.0f;
+                best.inst_id = res.instance_id;
+                best.prim_id = res.primitive_id;
+                hit_any = true;
+                hit_front = true;
+                break;
+            }
+            if (res.type != intersection_type::triangle) {
+                break;
+            }
+            if (!has_alpha_mask || tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shadow_ray)) {
+                best.t = res.distance;
+                best.u = res.triangle_barycentric_coord.x;
+                best.v = res.triangle_barycentric_coord.y;
+                best.inst_id = res.instance_id;
+                best.prim_id = res.primitive_id;
+                hit_any = true;
+                hit_front = res.triangle_front_facing;
+                break;
+            }
+            r.min_distance = res.distance + 1e-4f;
+            if (r.min_distance >= r.max_distance) break;
         }
-        if (!has_alpha_mask || tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shadow_ray)) {
-            best.t = res.distance;
-            best.u = res.triangle_barycentric_coord.x;
-            best.v = res.triangle_barycentric_coord.y;
-            best.inst_id = res.instance_id;
-            best.prim_id = res.primitive_id;
-            hit_any = true;
-            hit_front = res.triangle_front_facing;
-            break;
+    } else {
+        intersector<triangle_data, instancing> inter;
+        inter.assume_geometry_type(geometry_type::triangle);
+        inter.force_opacity(forced_opacity::opaque);
+        inter.set_triangle_cull_mode(triangle_cull_mode::none);
+        for (int s = 0; s < steps; ++s) {
+            auto res = inter.intersect(r, accel, mask);
+            if (res.type != intersection_type::triangle) {
+                break;
+            }
+            if (!has_alpha_mask || tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shadow_ray)) {
+                best.t = res.distance;
+                best.u = res.triangle_barycentric_coord.x;
+                best.v = res.triangle_barycentric_coord.y;
+                best.inst_id = res.instance_id;
+                best.prim_id = res.primitive_id;
+                hit_any = true;
+                hit_front = res.triangle_front_facing;
+                break;
+            }
+            r.min_distance = res.distance + 1e-4f;
+            if (r.min_distance >= r.max_distance) break;
         }
-        r.min_distance = res.distance + 1e-4f;
-        if (r.min_distance >= r.max_distance) break;
     }
     if (!hit_any) {
         best.inst_id = INVALID_PRIM;
@@ -612,8 +657,11 @@ inline bool hw_closest(
         rf.direction = d;
         rf.min_distance = max(r.min_distance, best.t - tie_eps);
         rf.max_distance = min(t_max, best.t + tie_eps);
-        inter.set_triangle_cull_mode(triangle_cull_mode::back);
-        auto fres = inter.intersect(rf, accel, mask);
+        intersector<triangle_data, instancing> inter_f;
+        inter_f.assume_geometry_type(geometry_type::triangle);
+        inter_f.force_opacity(forced_opacity::opaque);
+        inter_f.set_triangle_cull_mode(triangle_cull_mode::back);
+        auto fres = inter_f.intersect(rf, accel, mask);
         if (fres.type == intersection_type::triangle
             && abs(fres.distance - best.t) <= tie_eps
             && (!has_alpha_mask || tri_passes_alpha_mask(fres.instance_id, fres.primitive_id, fres.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shadow_ray)))
@@ -642,13 +690,49 @@ inline bool hw_occluded(
     float3 d,
     float t_min,
     float t_max,
-    uint ray_mask = MASK_ALL_SHADOW
+    uint ray_mask = MASK_ALL_SHADOW,
+    bool allow_curves = false
 ) {
     ray r;
     r.origin = o;
     r.direction = d;
     r.min_distance = t_min;
     r.max_distance = t_max;
+
+    if (allow_curves) {
+        intersector<triangle_data, curve_data, instancing> inter_c;
+        inter_c.assume_geometry_type(geometry_type::all);
+        inter_c.force_opacity(forced_opacity::opaque);
+        inter_c.set_triangle_cull_mode(triangle_cull_mode::none);
+        if (!has_alpha_mask) {
+            inter_c.accept_any_intersection(true);
+            return inter_c.intersect(r, accel, ray_mask).type != intersection_type::none;
+        }
+        uint solid_mask = ray_mask & (MASK_OPAQUE_SHADOW | MASK_TRANS_SHADOW | MASK_FLAG_SHADOW | MASK_HAIR);
+        if (solid_mask != 0u) {
+            inter_c.accept_any_intersection(true);
+            if (inter_c.intersect(r, accel, solid_mask).type != intersection_type::none) {
+                return true;
+            }
+        }
+        uint alpha_mask = ray_mask & MASK_ALPHA_SHADOW;
+        if (alpha_mask == 0u) return false;
+        intersector<triangle_data, instancing> inter_a;
+        inter_a.assume_geometry_type(geometry_type::triangle);
+        inter_a.force_opacity(forced_opacity::opaque);
+        inter_a.set_triangle_cull_mode(triangle_cull_mode::none);
+        inter_a.accept_any_intersection(false);
+        for (int s = 0; s < 8; ++s) {
+            auto res = inter_a.intersect(r, accel, alpha_mask);
+            if (res.type != intersection_type::triangle) return false;
+            if (tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, true)) {
+                return true;
+            }
+            r.min_distance = res.distance + 1e-4f;
+            if (r.min_distance >= r.max_distance) return false;
+        }
+        return false;
+    }
 
     intersector<triangle_data, instancing> inter;
     inter.assume_geometry_type(geometry_type::triangle);
@@ -1024,19 +1108,120 @@ inline Surface resolve_surface(
     device const GpuTexDesc* tex_descs,
     device const uchar* tex_pixels,
     device const uint4* shader_ops,
-    uint bounce = 0u
+    uint bounce = 0u,
+    bool allow_curves = false
 ) {
     GpuInstance inst = instances[hit.inst_id];
     uint vert_off = as_type<uint>(inst.nrm_r0.w);
     uint tri_off = as_type<uint>(inst.nrm_r1.w);
+    float3 pos = ray_o + ray_d * hit.t;
+    bool is_static = (inst.meta.y & 16u) != 0u;
+
+    // Native Metal 3 hardware flat-ribbon curve fast-path (`allow_curves && hit.v < -0.5f`).
+    if (allow_curves && hit.v < -0.5f) {
+        uint cp0 = tri_indices[tri_off * 3u + hit.prim_id];
+        GpuVertex g0 = verts[vert_off + cp0];
+        GpuVertex g1 = verts[vert_off + cp0 + 1u];
+        float cu = clamp(hit.u, 0.0f, 1.0f);
+        float3 p0_loc = g0.pos_u.xyz;
+        float3 p1_loc = g1.pos_u.xyz;
+        float r_loc = mix(g0.pos_u.w, g1.pos_u.w, cu);
+        float3 c_loc = mix(p0_loc, p1_loc, cu);
+        float3 c_w = is_static ? c_loc : inst_xform_pos(inst, c_loc);
+        float3 axis_loc = p1_loc - p0_loc;
+        float3 axis_w = is_static ? axis_loc : inst_xform_dir(inst, axis_loc);
+        float axis_len = length(axis_w);
+        float3 tan_seg = (axis_len > 1e-8f) ? (axis_w / axis_len) : float3(0.0f, 0.0f, 1.0f);
+        float3 t0_loc = decode_oct_u32(g0.attr.z);
+        float3 t1_loc = decode_oct_u32(g1.attr.z);
+        float3 t_loc = mix(t0_loc, t1_loc, cu);
+        float3 t_w = is_static ? t_loc : inst_xform_dir(inst, t_loc);
+        float tl = length(t_w);
+        float3 hair_tan = (tl > 1e-6f) ? (t_w / tl) : tan_seg;
+
+        float3 wo = normalize(-ray_d);
+        float sin_to = clamp(dot(wo, hair_tan), -0.999f, 0.999f);
+        float3 wo_p = wo - hair_tan * sin_to;
+        float wpl = length(wo_p);
+        float3 u_x;
+        if (wpl > 1e-5f) {
+            u_x = wo_p / wpl;
+        } else {
+            float3 t_fb, b_fb;
+            make_onb(hair_tan, t_fb, b_fb);
+            u_x = t_fb;
+        }
+        float3 u_y = normalize(cross(hair_tan, u_x));
+        float inst_scale = length(float3(inst.xform_r0.x, inst.xform_r1.x, inst.xform_r2.x));
+        float r_w = max(r_loc * inst_scale, 1e-6f);
+        float3 rel = pos - c_w;
+        float h_off = clamp(dot(rel, u_y) / r_w, -0.995f, 0.995f);
+        float cos_g = sqrt(max(1.0f - h_off * h_off, 1e-4f));
+        // Analytical round-cylinder radial normal reconstructed from flat ribbon hit offset `h_off`!
+        float3 gn = normalize(u_x * cos_g + u_y * h_off);
+        bool front = true;
+
+        uint mat_idx = resolve_mat_idx(inst, hit.prim_id, tri_mats);
+        uint packed_oid = inst.meta.x;
+        GpuMaterial m = mats[mat_idx];
+        float u_along = mix(as_type<float>(g0.attr.x), as_type<float>(g1.attr.x), cu);
+        float seed = as_type<float>(g0.attr.y);
+        float2 uv = apply_uv_xform(float2(u_along, seed), m.uv_xform, m.alpha_uv_rot.z);
+
+        Surface sp;
+        sp.specular_color = m.specular_color.xyz;
+        sp.pos = pos;
+        sp.geom_n = gn;
+        sp.n = gn;
+        sp.tangent = hair_tan;
+        float3 b_raw = cross(gn, hair_tan);
+        float b_len = length(b_raw);
+        sp.bitangent = (b_len > 1e-6f) ? (b_raw / b_len) : u_y;
+        sp.uv = uv;
+        sp.base_color = m.base_color_metal.xyz;
+        if (m.tex_ids_a.x >= 0) {
+            sp.base_color *= sample_tex_bilinear(m.tex_ids_a.x, uv, tex_descs, tex_pixels).xyz;
+        }
+        sp.metalness = m.base_color_metal.w;
+        sp.roughness = m.spec_rough_ior_w.x;
+        sp.ior = m.spec_rough_ior_w.y;
+        sp.spec_w = m.spec_rough_ior_w.z;
+        sp.coat_w = m.spec_rough_ior_w.w;
+        sp.coat_r = m.emit_coat_fuzz_r.w;
+        sp.trans_col = m.trans_col_w.xyz;
+        sp.trans_w = m.trans_col_w.w;
+        sp.diff_trans_w = clamp(m.det8.w, 0.0f, 1.0f);
+        sp.dispersion = m.alpha_uv_rot.w;
+        sp.transmission_depth = as_type<float>(m.shader_range.z);
+        sp.fuzz_col = m.fuzz_col_w.xyz;
+        sp.fuzz_w = m.fuzz_col_w.w;
+        sp.fuzz_r = max(0.05f, float(m.shader_range.w & 0xFFFFu) * (1.0f / 65535.0f));
+        sp.diffuse_roughness = clamp(float(m.shader_range.w >> 16u) * (1.0f / 65535.0f), 0.0f, 1.0f);
+        sp.sss_radius = max(m.sss_params.xyz, float3(0.0f));
+        sp.sss_w = clamp(m.sss_params.w, 0.0f, 1.0f);
+        sp.sss_aniso = clamp(m.specular_color.w, -0.9f, 0.9f);
+        sp.sss_walk_active = false;
+        sp.material_flags = as_type<uint>(m.tex_ids_b.w);
+        sp.emission = m.emit_coat_fuzz_r.xyz;
+        sp.baked_ao = 1.0f;
+        sp.micro_ao = 1.0f;
+        sp.coat_darkening = m.det6.w;
+        sp.obj_id = packed_oid & 0x3FFFFFFFu;
+        sp.mat_id = mat_idx + 1u;
+        sp.shadow_catcher = (packed_oid & 0x80000000u) != 0u;
+        sp.front = front;
+        float a_c = max(sp.roughness * sp.roughness, 0.004f);
+        sp.alpha_x = a_c;
+        sp.alpha_y = a_c;
+        return sp;
+    }
+
     uint idx_base = (tri_off + hit.prim_id) * 3u;
     GpuVertex v0 = verts[vert_off + tri_indices[idx_base]];
     GpuVertex v1 = verts[vert_off + tri_indices[idx_base + 1u]];
     GpuVertex v2 = verts[vert_off + tri_indices[idx_base + 2u]];
 
     float wb = max(1.0f - hit.u - hit.v, 0.0f);
-    float3 pos = ray_o + ray_d * hit.t;
-    bool is_static = (inst.meta.y & 16u) != 0u;
     float3 de1 = v1.pos_u.xyz - v0.pos_u.xyz;
     float3 de2 = v2.pos_u.xyz - v0.pos_u.xyz;
     float3 e1 = is_static ? de1 : inst_xform_dir(inst, de1);
@@ -2697,8 +2882,11 @@ inline HairFrameGpu build_hair_frame_gpu(Surface sp, float3 wo) {
     float cos_gamma_o = sqrt(max(1.0f - h * h, 1e-6f));
 
     float eta = clamp(sp.ior, 1.01f, 2.5f);
-    float bm = clamp(sp.roughness, 0.05f, 1.0f);
-    float bn = clamp(sp.coat_r, 0.05f, 1.0f);
+    float var = clamp(sp.coat_w, 0.0f, 1.0f);
+    float u_along = clamp(sp.uv.x, 0.0f, 1.0f);
+    float r_seed = fract(sp.uv.y * 13.37f + 0.17f);
+    float bm = clamp(sp.roughness * (1.0f + (r_seed - 0.5f) * 0.32f * var) + 0.08f * u_along * u_along * var, 0.05f, 1.0f);
+    float bn = clamp(sp.coat_r * (1.0f + (r_seed - 0.5f) * 0.24f * var), 0.05f, 1.0f);
     float alpha = clamp(sp.sss_aniso, -0.22f, 0.22f);
 
     float bm2 = bm * bm;
@@ -2744,8 +2932,13 @@ inline HairFrameGpu build_hair_frame_gpu(Surface sp, float3 wo) {
     hf.phi_p[1] = 2.0f * gamma_t - 2.0f * gamma_o + PI;
     hf.phi_p[2] = 4.0f * gamma_t - 2.0f * gamma_o + TAU;
 
-    float var = clamp(sp.coat_w, 0.0f, 1.0f);
-    float mel_jitter = (var > 1e-4f) ? max(1.0f + (sp.uv.y - 0.5f) * 1.10f * var, 0.15f) : 1.0f;
+    float mel_jitter = 1.0f;
+    if (var > 1e-4f) {
+        float rt = 1.0f - clamp(u_along / 0.18f, 0.0f, 1.0f);
+        float root_tip = (1.16f - 0.36f * u_along) * (1.0f + 0.55f * rt * rt);
+        float strand_j = 1.0f + (sp.uv.y - 0.5f) * 1.10f * var;
+        mel_jitter = max(strand_j * (1.0f + (root_tip - 1.0f) * var), 0.15f);
+    }
     float3 sigma_a = max(sp.sss_radius, float3(0.0f)) * mel_jitter;
     float plen = 2.0f * cos_gt / cos_tt;
     float3 t_col = exp(-sigma_a * plen);
@@ -2851,6 +3044,49 @@ inline bool sample_hair_bsdf_frame_gpu(
     return true;
 }
 
+inline float hair_hit_radius_gpu(
+    HitInfo hit,
+    float3 hair_tan,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const GpuInstance* instances
+) {
+    GpuInstance inst = instances[hit.inst_id];
+    uint vert_off = as_type<uint>(inst.nrm_r0.w);
+    uint tri_off = as_type<uint>(inst.nrm_r1.w);
+    bool is_static = (inst.meta.y & 16u) != 0u;
+    if (FC_HAS_CURVES && hit.v < -0.5f) {
+        uint cp0 = tri_indices[tri_off * 3u + hit.prim_id];
+        float r_loc = mix(verts[vert_off + cp0].pos_u.w, verts[vert_off + cp0 + 1u].pos_u.w, clamp(hit.u, 0.0f, 1.0f));
+        float sc = is_static ? 1.0f : length(float3(inst.xform_r0.x, inst.xform_r1.x, inst.xform_r2.x));
+        return -max(r_loc * sc, 1e-6f);
+    }
+    if ((inst.meta.y & 1u) == 0u) return 0.0f;
+    uint idx_base = (tri_off + hit.prim_id) * 3u;
+    GpuVertex v0 = verts[vert_off + tri_indices[idx_base]];
+    GpuVertex v1 = verts[vert_off + tri_indices[idx_base + 1u]];
+    GpuVertex v2 = verts[vert_off + tri_indices[idx_base + 2u]];
+    float3 de1 = v1.pos_u.xyz - v0.pos_u.xyz;
+    float3 de2 = v2.pos_u.xyz - v0.pos_u.xyz;
+    float3 e1 = is_static ? de1 : inst_xform_dir(inst, de1);
+    float3 e2 = is_static ? de2 : inst_xform_dir(inst, de2);
+    float3 n0_w = is_static ? decode_oct_u32(v0.attr.x) : normalize(inst_xform_normal(inst, decode_oct_u32(v0.attr.x)));
+    float3 n1_w = is_static ? decode_oct_u32(v1.attr.x) : normalize(inst_xform_normal(inst, decode_oct_u32(v1.attr.x)));
+    float3 n2_w = is_static ? decode_oct_u32(v2.attr.x) : normalize(inst_xform_normal(inst, decode_oct_u32(v2.attr.x)));
+    float3 d1p = e1 - hair_tan * dot(e1, hair_tan);
+    float3 d2p = e2 - hair_tan * dot(e2, hair_tan);
+    float3 dn1 = n1_w - n0_w;
+    dn1 -= hair_tan * dot(dn1, hair_tan);
+    float3 dn2 = n2_w - n0_w;
+    dn2 -= hair_tan * dot(dn2, hair_tan);
+    float ldn1 = length(dn1);
+    float ldn2 = length(dn2);
+    float r_est = (ldn1 >= ldn2 && ldn1 > 0.05f)
+        ? (length(d1p) / ldn1)
+        : ((ldn2 > 0.05f) ? (length(d2p) / ldn2) : 0.0f);
+    return (r_est > 1e-6f && r_est < 0.25f) ? r_est : 0.0f;
+}
+
 inline float3 hair_exit_origin_gpu(
     instance_acceleration_structure accel,
     device const GpuVertex* verts,
@@ -2858,8 +3094,30 @@ inline float3 hair_exit_origin_gpu(
     device const uint* tri_mats,
     device const GpuInstance* instances,
     device const GpuMaterial* mats,
-    float3 pos, float3 geom_n, float3 wi
+    float3 pos, float3 geom_n, float3 shad_n, float3 hair_tan, float curve_radius, float3 wi
 ) {
+    if (curve_radius < 0.0f) {
+        // Zero-ray analytical exit for Metal 3 flat ribbon hair curves (starts on centerline plane).
+        float r_c = -curve_radius;
+        float eps = max(r_c * 0.25f, 2e-5f);
+        if (dot(geom_n, wi) >= 0.0f) {
+            return pos + geom_n * eps;
+        }
+        return pos + wi * (r_c * 1.15f + eps);
+    }
+    if (curve_radius > 0.0f) {
+        // Zero-ray analytical cylinder exit for hair prism/tube triangles (eliminates 3 BVH rays/bounce!).
+        float eps = max(curve_radius * 0.18f, 2e-5f);
+        float ndwi_g = dot(geom_n, wi);
+        if (ndwi_g >= 0.0f) {
+            return pos + geom_n * eps;
+        }
+        float ndwi = min(ndwi_g, dot(shad_n, wi));
+        float dt = dot(hair_tan, wi);
+        float sin2_t = max(1.0f - dt * dt, 0.04f);
+        float chord = clamp((-2.0f * curve_radius * ndwi) / sin2_t, curve_radius * 0.25f, curve_radius * 5.0f);
+        return pos + wi * (chord + eps);
+    }
     if (dot(geom_n, wi) >= 0.0f) {
         return pos + geom_n * 2e-4f;
     }
@@ -2870,7 +3128,7 @@ inline float3 hair_exit_origin_gpu(
     r.origin = o_in;
     r.direction = wi;
     r.min_distance = 1e-6f;
-    r.max_distance = 0.0045f;
+    r.max_distance = 0.25f;
     intersector<triangle_data, instancing> inter;
     inter.assume_geometry_type(geometry_type::triangle);
     inter.force_opacity(forced_opacity::opaque);
@@ -3179,7 +3437,7 @@ inline void eval_mnee_caustic_gpu(
         float rem = seed_max_t;
         for (uint step = 0u; step < 4u; ++step) {
             HitInfo h;
-            if (!hw_closest(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, seed_wi, 1e-4f, rem, h, true, MASK_ALL_SHADOW)) {
+            if (!hw_closest(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, seed_wi, 1e-4f, rem, h, true, MASK_ALL_SHADOW, FC_HAS_CURVES)) {
                 break;
             }
             MneeVertex mv;
@@ -3322,15 +3580,15 @@ inline void eval_mnee_caustic_gpu(
     if (ndl <= 1e-5f || !isfinite(det_ul) || det_ul <= 1e-12f) return;
 
     // 4. Visibility along bent refractive path
-    if (d1 > 5e-4f && hw_occluded(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, x0, wi0, 2e-4f, d1 - 3e-4f, MASK_ALL_SHADOW)) return;
+    if (d1 > 5e-4f && hw_occluded(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, x0, wi0, 2e-4f, d1 - 3e-4f, MASK_ALL_SHADOW, FC_HAS_CURVES)) return;
     if (k == 2u) {
         float3 d12v = v1.pos - v0.pos;
         float d12 = length(d12v);
-        if (d12 > 5e-4f && hw_occluded(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, v0.pos + d12v * (2e-4f / d12), d12v / d12, 1e-4f, d12 - 4e-4f, MASK_ALL_SHADOW)) return;
+        if (d12 > 5e-4f && hw_occluded(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, v0.pos + d12v * (2e-4f / d12), d12v / d12, 1e-4f, d12 - 4e-4f, MASK_ALL_SHADOW, FC_HAS_CURVES)) return;
     }
     float3 last_o = last_pos + last_gn * ((dot(wo_last, last_gn) >= 0.0f) ? 2e-4f : -2e-4f);
     float last_d = is_dir ? 1e6f : length(x_l - last_o);
-    if (last_d > 5e-4f && hw_occluded(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, last_o, wo_last, 2e-4f, last_d - 3e-4f, MASK_ALL_SHADOW)) return;
+    if (last_d > 5e-4f && hw_occluded(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, last_o, wo_last, 2e-4f, last_d - 3e-4f, MASK_ALL_SHADOW, FC_HAS_CURVES)) return;
 
     float3 fd, fs;
     eval_bsdf_pbr_split(sp, wo_cam, wi0, fd, fs);
@@ -3647,7 +3905,7 @@ inline float3 shadow_transmittance(instance_acceleration_structure accel, uint f
         float min_t = 1e-4f;
         for (uint step = 0u; step < 16u; ++step) {
             HitInfo hit;
-            if (!hw_closest(accel, masked, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, min_t, max_t, hit, true, MASK_ALL_SHADOW)) {
+            if (!hw_closest(accel, masked, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, min_t, max_t, hit, true, MASK_ALL_SHADOW, FC_HAS_CURVES)) {
                 return transmission;
             }
             GpuInstance inst = instances[hit.inst_id];
@@ -3678,10 +3936,10 @@ inline float3 shadow_transmittance(instance_acceleration_structure accel, uint f
         return float3(0.0f);
     }
     if ((flags & 1u) == 0u) {
-        return hw_occluded(accel, masked, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_ALL_SHADOW) ? 0.0f : 1.0f;
+        return hw_occluded(accel, masked, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_ALL_SHADOW, FC_HAS_CURVES) ? 0.0f : 1.0f;
     }
     // Stage 1: Fast any-hit reject against pure opaque blockers, hair strands, and camera-invisible flag cards.
-    if (hw_occluded(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_OPAQUE_SHADOW | MASK_FLAG_SHADOW | MASK_HAIR)) {
+    if (hw_occluded(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_OPAQUE_SHADOW | MASK_FLAG_SHADOW | MASK_HAIR, FC_HAS_CURVES)) {
         return float3(0.0f);
     }
     // Stage 2: Only traverse transmissive (and alpha-masked) instances if no opaque blocker hit.
@@ -3989,7 +4247,8 @@ inline float3 vol_raymarch_single_scatter(
     float ign_jit,
     thread uint& rng,
     thread float& out_tr,
-    bool all_lights_det = false
+    bool all_lights_det = false,
+    bool allow_curves = false
 ) {
     float max_d = eh.vol_params.y;
     float t_end = min(t_march, max_d);
@@ -4038,7 +4297,7 @@ inline float3 vol_raymarch_single_scatter(
                 float phase = vol_eval_hg(dot(ray_d, wi), g);
                 float3 unocc = lrad * (phase * w_pick / max(lpdf, 1e-5f));
                 if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
-                    if (!hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, p, wi, 1e-3f, ldist - 1e-3f)) {
+                    if (!hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, p, wi, 1e-3f, ldist - 1e-3f, MASK_ALL_SHADOW, allow_curves)) {
                         float l_tr = exp(-vol_optical_depth(p, wi, min(ldist, max_d), eh));
                         l_sum += unocc * l_tr;
                     }
@@ -4096,6 +4355,7 @@ kernel void kernel_realtime(
     bool has_mask = (fp.opts.x & 2u) != 0u;
     bool all_lights_det = (fp.opts.x & 8u) != 0u;
     bool low_noise = (fp.opts.x & 16u) != 0u;
+    bool has_curves = (fp.opts.x & 64u) != 0u;
     bool vol_all_lights = all_lights_det || low_noise;
     uint n_lights = fp.flags_seed.y;
     // Thin alpha-blended transparent layers (glTF alphaMode=BLEND, LOBE_ALPHA_BLEND = 1 << 11 = 2048u):
@@ -4108,7 +4368,7 @@ kernel void kernel_realtime(
     float total_t = 0.0f;
     bool hit_opaque = false;
     for (int bl = 0; bl < 5; ++bl) {
-        if (!hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, cur_o, ray_d, cur_tmin, fp.cam_fwd_far.w - total_t, hit)) {
+        if (!hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, cur_o, ray_d, cur_tmin, fp.cam_fwd_far.w - total_t, hit, false, MASK_ALL_VISIBLE, has_curves)) {
             break;
         }
         uint hmat_idx = resolve_mat_idx(instances[hit.inst_id], hit.prim_id, tri_mats);
@@ -4119,7 +4379,7 @@ kernel void kernel_realtime(
             hit_opaque = true;
             break;
         }
-        Surface bsp = resolve_surface(hit, cur_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops);
+        Surface bsp = resolve_surface(hit, cur_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops, 0u, has_curves);
         float a = clamp(hm.alpha_uv_rot.x, 0.0f, 1.0f);
         float3 bwo = normalize(-ray_d);
         float bnov = clamp(dot(bsp.n, bwo), 0.01f, 1.0f);
@@ -4141,7 +4401,7 @@ kernel void kernel_realtime(
             float vol_tr = 1.0f;
             float3 vol_in = vol_raymarch_single_scatter(
                 accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels,
-                lights, n_lights, *env_hdr, ray_o, ray_d, fp.cam_fwd_far.w, vol_jit, rng, vol_tr, vol_all_lights
+                lights, n_lights, *env_hdr, ray_o, ray_d, fp.cam_fwd_far.w, vol_jit, rng, vol_tr, vol_all_lights, has_curves
             );
             bg = bg * vol_tr + vol_in;
         }
@@ -4166,7 +4426,7 @@ kernel void kernel_realtime(
         return;
     }
 
-    Surface sp = resolve_surface(hit, cur_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops);
+    Surface sp = resolve_surface(hit, cur_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops, 0u, has_curves);
     hit.t += total_t;
     float3 wo = normalize(-ray_d);
     float3 sh_o = sp.pos + sp.geom_n * 2e-4f;
@@ -4305,7 +4565,7 @@ kernel void kernel_realtime(
                             penumbra_px = max(penumbra_px, clamp(soft_r * 0.25f * px_per_m, 0.0f, 4.0f));
                     } else if (measure_blocker) {
                         HitInfo bhit;
-                        occ = hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, 1e-4f, ldist - 1e-4f, bhit, true, MASK_ALL_SHADOW);
+                        occ = hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, 1e-4f, ldist - 1e-4f, bhit, true, MASK_ALL_SHADOW, has_curves);
                         if (occ) {
                             float r_world = (lkind == 0)
                                 ? (bhit.t * soft_r)
@@ -4313,7 +4573,7 @@ kernel void kernel_realtime(
                             penumbra_px = max(penumbra_px, clamp(r_world * px_per_m, 0.0f, 10.0f));
                         }
                     } else {
-                        occ = hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, 1e-4f, ldist - 1e-4f);
+                        occ = hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, 1e-4f, ldist - 1e-4f, MASK_ALL_SHADOW, has_curves);
                         if (occ && soft_r > 1e-4f) {
                             penumbra_px = max(penumbra_px, clamp(soft_r * 0.25f * px_per_m, 0.0f, 4.0f));
                         }
@@ -4344,7 +4604,7 @@ kernel void kernel_realtime(
         float sr = sqrt(r1);
         float phi = (ign + float(a) * inv_ao) * TAU;
         float3 ad = normalize(t_b * (sr * cos(phi)) + b_b * (sr * sin(phi)) + sp.n * sqrt(max(1.0f - r1, 0.0f)));
-        if (!hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, ad, 1e-4f, 1.8f)) {
+        if (!hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, ad, 1e-4f, 1.8f, MASK_ALL_SHADOW, has_curves)) {
             ao_vis += inv_ao;
         }
     }
@@ -5285,10 +5545,10 @@ kernel void kernel_pathtrace(
                 HitInfo hit;
                 bool mesh_hit = false;
                 if (!FC_HAS_BLEND_OR_COLL) {
-                    mesh_hit = hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, ray_o, ray_d, t_min, t_max, hit, false, ray_mask);
+                    mesh_hit = hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, ray_o, ray_d, t_min, t_max, hit, false, ray_mask, FC_HAS_CURVES);
                 } else {
                 for (uint cseg = 0u; cseg < 6u; ++cseg) {
-                    mesh_hit = hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, ray_o, ray_d, t_min, t_max, hit, false, ray_mask);
+                    mesh_hit = hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, ray_o, ray_d, t_min, t_max, hit, false, ray_mask, FC_HAS_CURVES);
                     if (!mesh_hit) break;
                     GpuInstance c_inst = instances[hit.inst_id];
                     uint c_mid = resolve_mat_idx(c_inst, hit.prim_id, tri_mats);
@@ -5296,7 +5556,7 @@ kernel void kernel_pathtrace(
                     uint c_flags = as_type<uint>(c_mat.tex_ids_b.w);
                     bool c_is_blend = ((c_flags & 2048u) != 0u) && (c_mat.alpha_uv_rot.x < 0.985f);
                     if (c_is_blend && cseg < 5u) {
-                        Surface bsp = resolve_surface(hit, ray_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops, bounce);
+                        Surface bsp = resolve_surface(hit, ray_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops, bounce, FC_HAS_CURVES);
                         float a = clamp(c_mat.alpha_uv_rot.x, 0.0f, 1.0f);
                         float3 bwo = normalize(-ray_d);
                         float bnov = clamp(dot(bsp.n, bwo), 0.01f, 1.0f);
@@ -5377,7 +5637,7 @@ kernel void kernel_pathtrace(
                         // smoke/fire on sample 0 so OIDN cleanAux never sees 1-spp salt-and-pepper
                         // between floor/mesh hits and sky across the volume silhouette.
                         if (pass == 0u && bounce == 0u && s == 0u && mesh_hit && !area_hit) {
-                            Surface sp_bg = resolve_surface(hit, ray_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops, 0u);
+                            Surface sp_bg = resolve_surface(hit, ray_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops, 0u, FC_HAS_CURVES);
                             prim_alb = sp_bg.base_color;
                             prim_n = sp_bg.n;
                             prim_z = hit.t;
@@ -5659,7 +5919,7 @@ kernel void kernel_pathtrace(
                 }
 
                 if (pass == 0u && bounce == 0u) sample_hit_surf = true;
-                Surface sp = resolve_surface(hit, ray_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops, bounce);
+                Surface sp = resolve_surface(hit, ray_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops, bounce, FC_HAS_CURVES);
                 if (FC_HAS_DETAIL_OR_DECALS && bounce <= 1u) {
                     GpuInstance s_inst = instances[hit.inst_id];
                     GpuMaterial s_mat = mats[resolve_mat_idx(s_inst, hit.prim_id, tri_mats)];
@@ -5753,6 +6013,7 @@ kernel void kernel_pathtrace(
                 // paths (PBR / Glass / Random-Walk SSS) pay zero register-pressure spill.
                 if (is_hair) {
                     HairFrameGpu hair_frame = build_hair_frame_gpu(sp, wo);
+                    float hair_rad = hair_hit_radius_gpu(hit, sp.tangent, verts, tri_indices, instances);
                     if (FC_HAS_LIGHTS && n_lights > 0u) {
                         uint li = 0u;
                         float ris_mul = 1.0f;
@@ -5770,7 +6031,7 @@ kernel void kernel_pathtrace(
                                 float3 unocc = fs * scale_l;
                                 if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
                                     sh_tests_f += 1.0f;
-                                    float3 sh_o_use = hair_exit_origin_gpu(accel, verts, tri_indices, tri_mats, instances, mats, sp.pos, sp.geom_n, wi);
+                                    float3 sh_o_use = hair_exit_origin_gpu(accel, verts, tri_indices, tri_mats, instances, mats, sp.pos, sp.geom_n, sp.n, sp.tangent, hair_rad, wi);
                                     float sh_max_t = max(ldist - 1e-4f, 1e-4f);
                                     float3 tr = shadow_transmittance(accel, shadow_flags, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o_use, wi, sh_max_t, as_type<uint>(lights[li].shape.w), obj_link_masks);
                                     if (any(tr > 0.0f)) {
@@ -5809,7 +6070,7 @@ kernel void kernel_pathtrace(
                         float3 scale_e = thru * erad * (1.0f / epdf);
                         float3 unocc = fs * scale_e;
                         if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
-                            float3 sh_o_use = hair_exit_origin_gpu(accel, verts, tri_indices, tri_mats, instances, mats, sp.pos, sp.geom_n, wi_e);
+                            float3 sh_o_use = hair_exit_origin_gpu(accel, verts, tri_indices, tri_mats, instances, mats, sp.pos, sp.geom_n, sp.n, sp.tangent, hair_rad, wi_e);
                             float3 tr = shadow_transmittance(accel, shadow_flags, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o_use, wi_e, 1e6f, 0xFFFFFFFFu, obj_link_masks);
                             if (any(tr > 0.0f)) {
                                 if (FC_HAS_VOXEL_VOL) {
@@ -5844,7 +6105,7 @@ kernel void kernel_pathtrace(
                     last_delta = false;
                     last_pdf = hpdf;
                     min_r = max(min_r, min(sp.roughness, 0.35f));
-                    ray_o = hair_exit_origin_gpu(accel, verts, tri_indices, tri_mats, instances, mats, sp.pos, sp.geom_n, wi);
+                    ray_o = hair_exit_origin_gpu(accel, verts, tri_indices, tri_mats, instances, mats, sp.pos, sp.geom_n, sp.n, sp.tangent, hair_rad, wi);
                     if (bounce >= 1u) {
                         float max_thru = max(max(thru.x, thru.y), thru.z);
                         if (bounce >= 2u || max_thru < 0.95f) {

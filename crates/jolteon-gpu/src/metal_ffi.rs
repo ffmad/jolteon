@@ -315,6 +315,7 @@ impl MetalDevice {
         }
         unsafe {
             let tri_cls = objc_getClass(c"MTLAccelerationStructureTriangleGeometryDescriptor".as_ptr());
+            let curve_cls = objc_getClass(c"MTLAccelerationStructureCurveGeometryDescriptor".as_ptr());
             let prim_cls = objc_getClass(c"MTLPrimitiveAccelerationStructureDescriptor".as_ptr());
             let inst_cls = objc_getClass(c"MTLInstanceAccelerationStructureDescriptor".as_ptr());
             let nsarray_cls = objc_getClass(c"NSArray".as_ptr());
@@ -339,21 +340,51 @@ impl MetalDevice {
             let mut max_single_scratch = 256usize;
 
             for m in meshes {
-                let geom_desc = msg0_id(tri_cls, sel("descriptor"));
-                msg1_void(geom_desc, sel("setVertexBuffer:"), vbuf.raw);
-                set_usize(geom_desc, sel("setVertexBufferOffset:"), m.vert_offset * 32);
-                set_usize(geom_desc, sel("setVertexFormat:"), 30); // MTLAttributeFormatFloat3 = 30
-                set_usize(geom_desc, sel("setVertexStride:"), 32); // sizeof(GpuVertex)
-                msg1_void(geom_desc, sel("setIndexBuffer:"), ibuf.raw);
-                set_usize(geom_desc, sel("setIndexBufferOffset:"), m.tri_offset * 12);
-                set_usize(geom_desc, sel("setIndexType:"), 1); // MTLIndexTypeUInt32 = 1
-                set_usize(geom_desc, sel("setTriangleCount:"), m.tri_count);
-                set_bool(geom_desc, sel("setOpaque:"), u8::from(m.opaque));
+                let geom_desc = if m.is_curve {
+                    if curve_cls.is_null() {
+                        for b in blases {
+                            msg0_void(b, sel("release"));
+                        }
+                        return Err("Metal HW-BVH: MTLAccelerationStructureCurveGeometryDescriptor unavailable".into());
+                    }
+                    let gd = msg0_id(curve_cls, sel("descriptor"));
+                    msg1_void(gd, sel("setControlPointBuffer:"), vbuf.raw);
+                    set_usize(gd, sel("setControlPointBufferOffset:"), m.vert_offset * 32);
+                    set_usize(gd, sel("setControlPointCount:"), m.vert_count);
+                    set_usize(gd, sel("setControlPointStride:"), 32);
+                    set_usize(gd, sel("setControlPointFormat:"), 30); // MTLAttributeFormatFloat3 = 30
+                    msg1_void(gd, sel("setRadiusBuffer:"), vbuf.raw);
+                    set_usize(gd, sel("setRadiusBufferOffset:"), m.vert_offset * 32 + 12);
+                    set_usize(gd, sel("setRadiusFormat:"), 28); // MTLAttributeFormatFloat = 28
+                    set_usize(gd, sel("setRadiusStride:"), 32);
+                    msg1_void(gd, sel("setIndexBuffer:"), ibuf.raw);
+                    set_usize(gd, sel("setIndexBufferOffset:"), m.tri_offset * 12);
+                    set_usize(gd, sel("setIndexType:"), 1); // MTLIndexTypeUInt32 = 1
+                    set_usize(gd, sel("setSegmentCount:"), m.curve_seg_count);
+                    set_usize(gd, sel("setSegmentControlPointCount:"), 2);
+                    set_usize(gd, sel("setCurveType:"), 1); // MTLCurveTypeFlat = 1 (camera-facing hardware ribbon)
+                    set_usize(gd, sel("setCurveBasis:"), 2); // MTLCurveBasisLinear = 2
+                    set_usize(gd, sel("setCurveEndCaps:"), 0); // MTLCurveEndCapsNone = 0
+                    set_bool(gd, sel("setOpaque:"), 1);
+                    gd
+                } else {
+                    let gd = msg0_id(tri_cls, sel("descriptor"));
+                    msg1_void(gd, sel("setVertexBuffer:"), vbuf.raw);
+                    set_usize(gd, sel("setVertexBufferOffset:"), m.vert_offset * 32);
+                    set_usize(gd, sel("setVertexFormat:"), 30); // MTLAttributeFormatFloat3 = 30
+                    set_usize(gd, sel("setVertexStride:"), 32); // sizeof(GpuVertex)
+                    msg1_void(gd, sel("setIndexBuffer:"), ibuf.raw);
+                    set_usize(gd, sel("setIndexBufferOffset:"), m.tri_offset * 12);
+                    set_usize(gd, sel("setIndexType:"), 1); // MTLIndexTypeUInt32 = 1
+                    set_usize(gd, sel("setTriangleCount:"), m.tri_count);
+                    set_bool(gd, sel("setOpaque:"), u8::from(m.opaque));
+                    gd
+                };
 
                 let geom_arr = msg1_id(nsarray_cls, sel("arrayWithObject:"), geom_desc);
                 let accel_desc = msg0_id(prim_cls, sel("descriptor"));
                 msg1_void(accel_desc, sel("setGeometryDescriptors:"), geom_arr);
-                if !prefer_fast_trace && m.tri_count >= 100_000 {
+                if !prefer_fast_trace && !m.is_curve && m.tri_count >= 100_000 {
                     // Single-shot builds trade trace speed for faster one-off BVH build;
                     // multi-frame resident mounts use default high-quality fast-trace BVHs.
                     // MTLAccelerationStructureUsagePreferFastBuild = (1 << 1)

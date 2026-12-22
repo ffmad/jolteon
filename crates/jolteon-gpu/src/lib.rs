@@ -310,13 +310,13 @@ mod imp {
         }
 
         /// Return a Metal function-constant-specialized `kernel_pathtrace` pipeline for the
-        /// active 11-bit scene feature mask (dead-code-eliminating unused branches & registers).
+        /// active 16-bit scene feature mask (dead-code-eliminating unused branches & registers).
         fn pso_pathtrace_for(&self, mask: u32) -> Result<&ComputePipeline, String> {
             #[cfg(target_os = "macos")]
             {
                 let mut map = self.pso_pathtrace_variants.borrow_mut();
                 if !map.contains_key(&mask) {
-                    let constants: [(usize, bool); 15] = [
+                    let constants: [(usize, bool); 16] = [
                         (0, (mask & (1 << 0)) != 0), // FC_HAS_FOG
                         (1, (mask & (1 << 1)) != 0), // FC_HAS_BLEND_OR_COLL
                         (2, (mask & (1 << 2)) != 0), // FC_HAS_DETAIL_OR_DECALS
@@ -332,6 +332,7 @@ mod imp {
                         (12, (mask & (1 << 12)) != 0), // FC_HAS_CAUSTICS
                         (13, (mask & (1 << 13)) != 0), // FC_HAS_LIGHT_LINK
                         (14, (mask & (1 << 14)) != 0), // FC_HAS_LIGHT_GROUPS
+                        (15, (mask & (1 << 15)) != 0), // FC_HAS_CURVES
                     ];
                     let built = self.device.new_compute_pipeline_with_bool_constants(
                         &self.lib,
@@ -440,6 +441,7 @@ mod imp {
         pub has_sss: bool,
         pub has_voxel_vol: bool,
         pub has_hair: bool,
+        pub has_curves: bool,
         pub has_caustics: bool,
         pub has_light_link: bool,
         tlas_instances: Vec<TlasInstanceDesc>,
@@ -645,6 +647,7 @@ mod imp {
                     has_sss,
                     has_voxel_vol,
                     has_hair,
+                    has_curves: plan.has_curves,
                     has_caustics,
                     has_light_link,
                     tlas_instances: plan.tlas_instances,
@@ -813,6 +816,7 @@ mod imp {
                 has_sss: packed.has_sss,
                 has_voxel_vol: packed.has_voxel_vol,
                 has_hair: packed.has_hair,
+                has_curves: false,
                 has_caustics: packed.has_caustics,
                 has_light_link: packed.has_light_link,
                 tlas_instances: Vec::new(),
@@ -1291,7 +1295,8 @@ mod imp {
                     | (u32::from(gpu_scene.has_hair) << 11)
                     | (u32::from(gpu_scene.has_caustics) << 12)
                     | (u32::from(gpu_scene.has_light_link) << 13)
-                    | (u32::from(num_lg > 0) << 14);
+                    | (u32::from(num_lg > 0) << 14)
+                    | (u32::from(gpu_scene.has_curves) << 15);
                 let pso_pt = ctx.pso_pathtrace_for(pt_feature_mask)?;
 
                 if guide_enabled {
@@ -1683,11 +1688,14 @@ mod imp {
                         } else {
                             (0.0, 0.0)
                         };
-                        let fp = build_frame_params(
+                        let mut fp = build_frame_params(
                             &scene.camera, &rt_cfg, gpu_scene.root_node, gpu_scene.num_lights,
                             gpu_scene.has_transmissive, gpu_scene.has_alpha_mask, gpu_scene.has_area_lights,
                             f, jit, Some(&scene.camera), 0.0, true,
                         );
+                        if gpu_scene.has_curves {
+                            fp.opts[0] |= 64;
+                        }
                         sess.fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
                         sess.np_buf.as_mut_slice::<GpuNeuralParams>(1)[0] = GpuNeuralParams {
                             dims: [rw, rh, cfg.width, cfg.height],
@@ -1868,6 +1876,9 @@ mod imp {
                     // Its unused velocity buffer is scratch for two shadow masks.
                     if cfg.paired_shadows && cfg.low_noise_preview && !cfg.all_light_shadows && frames > 1 {
                         fp.opts[0] |= 32 | (cfg.near_shadow_samples.min(16) << 8);
+                    }
+                    if gpu_scene.has_curves {
+                        fp.opts[0] |= 64;
                     }
                     sc.fp_bufs[f as usize].as_mut_slice::<GpuFrameParams>(1)[0] = fp;
                 }
@@ -2083,7 +2094,7 @@ mod imp {
             (0.0, 0.0)
         };
         let taa_alpha = if !use_metal_sr && is_still && session.frame_idx > 0 { 0.12 } else { 0.0 };
-        let fp = build_frame_params(
+        let mut fp = build_frame_params(
             &scene.camera,
             &rt_cfg,
             gpu_scene.root_node,
@@ -2097,6 +2108,9 @@ mod imp {
             taa_alpha,
             is_still,
         );
+        if gpu_scene.has_curves {
+            fp.opts[0] |= 64;
+        }
         session.fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
 
         let pp = GpuPostParams {
@@ -3855,8 +3869,13 @@ mod tests {
         sc.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ONE);
         let mut groom = jolteon_ir::HairGroom { name: "fiber".into(), ..Default::default() };
         groom.push_strand(
-            &[Vec3::new(0.0, 0.0, -0.5), Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.5)],
-            &[0.08, 0.08, 0.08],
+            &[
+                Vec3::new(0.0, 0.0, -0.5),
+                Vec3::new(0.0, 0.0, -0.25),
+                Vec3::new(0.0, 0.0, 0.25),
+                Vec3::new(0.0, 0.0, 0.5),
+            ],
+            &[0.08, 0.08, 0.08, 0.08],
             0.5,
         );
         let m_white = sc.add_material(Material::preset("hair_white"));
@@ -3893,7 +3912,7 @@ mod tests {
         let mut sc2 = Scene::default();
         sc2.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
         let m_aub = sc2.add_material(Material::preset("hair_auburn"));
-        let mid2 = sc2.add_mesh(groom.to_mesh(m_aub, 6));
+        let mid2 = sc2.add_mesh(groom.to_mesh(m_aub, 24));
         let mut obj2 = jolteon_ir::SceneObject::new(1, "fiber", mid2);
         obj2.material_override = Some(m_aub);
         sc2.add_object(obj2);

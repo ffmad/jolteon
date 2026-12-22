@@ -66,6 +66,10 @@ pub struct BlasMeshDesc {
     pub tri_offset: usize,
     pub tri_count: usize,
     pub opaque: bool,
+    /// When `true`, this BLAS uses Metal 3 native hardware round curves (`MTLCurveBasisLinear`,
+    /// 2 control points per segment, `pos_u.xyz` = position, `pos_u.w` = radius).
+    pub is_curve: bool,
+    pub curve_seg_count: usize,
 }
 
 /// Per-instance descriptor for building the hardware TLAS.
@@ -90,6 +94,8 @@ pub struct MeshPackSlice {
     pub tri_count: usize,
     pub mat_override: Option<u32>,
     pub oid_slot: u32,
+    pub is_curve: bool,
+    pub curve_seg_count: usize,
 }
 
 /// Precomputed layout plan for zero-copy BLAS/TLAS scene upload.
@@ -104,6 +110,7 @@ pub struct InstancedScenePlan {
     pub total_tris: usize,
     pub has_transmissive: bool,
     pub has_alpha_mask: bool,
+    pub has_curves: bool,
 }
 
 /// 336-byte per-material GPU payload (matches `GpuMaterial` in `shaders.metal`).
@@ -433,10 +440,26 @@ pub fn plan_instanced_scene_opts(
         };
         let has_normals = mesh.normals.len() == mesh.positions.len();
         let has_tangents = mesh.tangents.len() == mesh.positions.len();
+        let is_hw_curve = cfg!(target_os = "macos")
+            && inst_hair
+            && !inst_alpha
+            && !inst_trans
+            && mesh.curves.as_ref().is_some_and(|g| {
+                if g.num_strands() == 0 || g.points.len() < 2 {
+                    return false;
+                }
+                match std::env::var("JOLTEON_HW_CURVES").ok().and_then(|v| v.parse::<u32>().ok()) {
+                    Some(0) => false,
+                    Some(_) => true,
+                    // Auto threshold: enable native Metal 3 flat curves on dense grooms (>= 100k segments)
+                    // where 4.6x lower VRAM & ~37% faster BVH upload match or beat triangle end-to-end time.
+                    None => g.points.len().saturating_sub(g.num_strands()) >= 100_000,
+                }
+            });
         obj_info.push((oi, inst_alpha, inst_trans, mask, has_normals, has_tangents));
         // Coalesce small/medium single-use static objects (`<= 50k` tris each); leave mega-meshes
-        // as individual BLASes so the GPU BVH builder can construct them concurrently.
-        if coalesce_static && can_pack_16 && mesh_ref_count[obj.mesh_idx] == 1 && mesh.indices.len() <= 50_000 {
+        // and native hardware curve grooms as individual BLASes.
+        if coalesce_static && !is_hw_curve && can_pack_16 && mesh_ref_count[obj.mesh_idx] == 1 && mesh.indices.len() <= 50_000 {
             static_buckets.entry((mask, has_normals, has_tangents)).or_default().push(oi);
         }
     }
@@ -461,6 +484,7 @@ pub fn plan_instanced_scene_opts(
     let mut total_tris = 0usize;
     let mut any_alpha = false;
     let mut any_trans = false;
+    let mut any_curves = false;
 
     // 3. Emit normal 2-level instanced BLASes & TLAS instances for non-coalesced objects.
     let mut mesh_to_blas: Vec<Option<usize>> = vec![None; scene.meshes.len()];
@@ -470,42 +494,108 @@ pub fn plan_instanced_scene_opts(
         }
         let obj = &scene.objects[oi];
         let mesh = &scene.meshes[obj.mesh_idx];
+        let (m_alpha, _, _, m_hair) = get_mesh_flags(obj.mesh_idx);
+        let inst_hair = obj
+            .material_override
+            .map(|ov| *mat_is_hair.get(ov.min(mat_cap) as usize).unwrap_or(&false))
+            .unwrap_or(m_hair);
+        let is_hw_curve = cfg!(target_os = "macos")
+            && inst_hair
+            && !inst_alpha
+            && !inst_trans
+            && mesh.curves.as_ref().is_some_and(|g| {
+                if g.num_strands() == 0 || g.points.len() < 2 {
+                    return false;
+                }
+                match std::env::var("JOLTEON_HW_CURVES").ok().and_then(|v| v.parse::<u32>().ok()) {
+                    Some(0) => false,
+                    Some(_) => true,
+                    // Auto threshold: enable native Metal 3 flat curves on dense grooms (>= 100k segments)
+                    // where 4.6x lower VRAM & ~37% faster BVH upload match or beat triangle end-to-end time.
+                    None => g.points.len().saturating_sub(g.num_strands()) >= 100_000,
+                }
+            });
+
         let blas_idx = if let Some(bi) = mesh_to_blas[obj.mesh_idx] {
             bi
         } else {
             let bi = meshes.len();
             mesh_to_blas[obj.mesh_idx] = Some(bi);
-            let (m_alpha, _, _, _) = get_mesh_flags(obj.mesh_idx);
             let vo = total_verts;
             let to = total_tris;
-            meshes.push(BlasMeshDesc {
-                scene_mesh_idx: obj.mesh_idx,
-                vert_offset: vo,
-                vert_count: mesh.positions.len(),
-                tri_offset: to,
-                tri_count: mesh.indices.len(),
-                opaque: !m_alpha,
-            });
-            pack_slices.push(MeshPackSlice {
-                scene_mesh_idx: obj.mesh_idx,
-                static_obj_idx: None,
-                vert_offset: vo,
-                vert_count: mesh.positions.len(),
-                local_vert_base: 0,
-                tri_offset: to,
-                tri_count: mesh.indices.len(),
-                mat_override: None,
-                oid_slot: 0,
-            });
-            total_verts += mesh.positions.len();
-            total_tris += mesh.indices.len();
+            if is_hw_curve {
+                let groom = mesh.curves.as_ref().unwrap();
+                let mut seg_count = 0usize;
+                for s in 0..groom.num_strands() {
+                    let cnt = (groom.strand_starts[s + 1] - groom.strand_starts[s]) as usize;
+                    if cnt >= 2 {
+                        seg_count += cnt - 1;
+                    }
+                }
+                let cp_count = groom.points.len();
+                // Pack 1 u32 control-point index per curve segment inside the shared `tri_indices` buffer
+                let tri_slots = (seg_count + 2) / 3;
+                meshes.push(BlasMeshDesc {
+                    scene_mesh_idx: obj.mesh_idx,
+                    vert_offset: vo,
+                    vert_count: cp_count,
+                    tri_offset: to,
+                    tri_count: tri_slots,
+                    opaque: true,
+                    is_curve: true,
+                    curve_seg_count: seg_count,
+                });
+                pack_slices.push(MeshPackSlice {
+                    scene_mesh_idx: obj.mesh_idx,
+                    static_obj_idx: None,
+                    vert_offset: vo,
+                    vert_count: cp_count,
+                    local_vert_base: 0,
+                    tri_offset: to,
+                    tri_count: tri_slots,
+                    mat_override: None,
+                    oid_slot: 0,
+                    is_curve: true,
+                    curve_seg_count: seg_count,
+                });
+                total_verts += cp_count;
+                total_tris += tri_slots;
+            } else {
+                meshes.push(BlasMeshDesc {
+                    scene_mesh_idx: obj.mesh_idx,
+                    vert_offset: vo,
+                    vert_count: mesh.positions.len(),
+                    tri_offset: to,
+                    tri_count: mesh.indices.len(),
+                    opaque: !m_alpha,
+                    is_curve: false,
+                    curve_seg_count: 0,
+                });
+                pack_slices.push(MeshPackSlice {
+                    scene_mesh_idx: obj.mesh_idx,
+                    static_obj_idx: None,
+                    vert_offset: vo,
+                    vert_count: mesh.positions.len(),
+                    local_vert_base: 0,
+                    tri_offset: to,
+                    tri_count: mesh.indices.len(),
+                    mat_override: None,
+                    oid_slot: 0,
+                    is_curve: false,
+                    curve_seg_count: 0,
+                });
+                total_verts += mesh.positions.len();
+                total_tris += mesh.indices.len();
+            }
             bi
         };
-        if inst_alpha {
+        let blas_is_curve = meshes[blas_idx].is_curve;
+        if inst_alpha && !blas_is_curve {
             meshes[blas_idx].opaque = false;
         }
         any_alpha |= inst_alpha;
         any_trans |= inst_trans;
+        any_curves |= blas_is_curve;
 
         let desc = meshes[blas_idx];
         let m = obj.transform.cols;
@@ -513,10 +603,20 @@ pub fn plan_instanced_scene_opts(
         let inst_flags = u32::from(has_normals)
             | (u32::from(has_tangents) << 1)
             | (u32::from(inst_alpha) << 2)
-            | (u32::from(inst_trans) << 3);
+            | (u32::from(inst_trans) << 3)
+            | (u32::from(blas_is_curve) << 5);
         let shadow_flag = if obj.casts_shadow { 0 } else { 1u32 << 30 };
         let packed_oid = obj.id | shadow_flag | if obj.is_shadow_catcher { 1u32 << 31 } else { 0 };
-        let mat_ov = obj.material_override.map(|v| v.min(mat_cap)).unwrap_or(u32::MAX);
+        let mat_ov = obj
+            .material_override
+            .map(|v| v.min(mat_cap))
+            .unwrap_or_else(|| {
+                if blas_is_curve {
+                    mesh.tri_materials.first().copied().unwrap_or(0).min(mat_cap)
+                } else {
+                    u32::MAX
+                }
+            });
 
         tlas_instances.push(TlasInstanceDesc {
             transform: obj.transform,
@@ -571,6 +671,8 @@ pub fn plan_instanced_scene_opts(
                 tri_count: mesh.indices.len(),
                 mat_override: obj.material_override.map(|v| v.min(mat_cap)),
                 oid_slot,
+                is_curve: false,
+                curve_seg_count: 0,
             });
             batch_vc += mesh.positions.len();
             batch_tc += mesh.indices.len();
@@ -582,6 +684,8 @@ pub fn plan_instanced_scene_opts(
             tri_offset: batch_to,
             tri_count: batch_tc,
             opaque: !inst_alpha,
+            is_curve: false,
+            curve_seg_count: 0,
         });
         total_verts += batch_vc;
         total_tris += batch_tc;
@@ -622,6 +726,7 @@ pub fn plan_instanced_scene_opts(
         total_tris,
         has_transmissive: any_trans,
         has_alpha_mask: any_alpha,
+        has_curves: any_curves,
     }
 }
 
@@ -844,6 +949,56 @@ pub fn pack_unique_meshes_into(
     }
     let mut v_chunks = Vec::new();
     for s_desc in &plan.pack_slices {
+        if s_desc.is_curve {
+            // Pack hair curve control points (`pos_u = [x, y, z, radius]`, `attr = [u_along, seed, oct(T), 0]`)
+            // and 1 u32 segment start index per linear curve segment.
+            let mesh = &scene.meshes[s_desc.scene_mesh_idx];
+            let groom = mesh.curves.as_ref().expect("curve slice missing HairGroom");
+            let v_dst = &mut verts_out[s_desc.vert_offset..s_desc.vert_offset + s_desc.vert_count];
+            let i_dst = &mut indices_out[s_desc.tri_offset * 3..s_desc.tri_offset * 3 + s_desc.tri_count * 3];
+            let mut seg_cursor = 0usize;
+            for strand_idx in 0..groom.num_strands() {
+                let i0 = groom.strand_starts[strand_idx] as usize;
+                let i1 = groom.strand_starts[strand_idx + 1] as usize;
+                let cnt = i1.saturating_sub(i0);
+                if cnt < 2 {
+                    continue;
+                }
+                let seed = groom.strand_seeds.get(strand_idx).copied().unwrap_or(0.5);
+                let inv_seg = 1.0 / (cnt - 1) as f32;
+                for k in 0..cnt {
+                    let gi = i0 + k;
+                    let p = groom.points[gi];
+                    let r = groom.radii[gi].max(1e-5);
+                    let d = if k == 0 {
+                        groom.points[gi + 1] - p
+                    } else if k + 1 == cnt {
+                        p - groom.points[gi - 1]
+                    } else {
+                        groom.points[gi + 1] - groom.points[gi - 1]
+                    };
+                    let tan = d.try_normalize().unwrap_or(Vec3::new(0.0, 0.0, -1.0));
+                    let u_along = k as f32 * inv_seg;
+                    v_dst[gi] = GpuVertex {
+                        pos_u: [p.x, p.y, p.z, r],
+                        attr: [
+                            u_along.to_bits(),
+                            seed.to_bits(),
+                            oct_encode_snorm16x2(tan),
+                            0,
+                        ],
+                    };
+                    if k + 1 < cnt {
+                        i_dst[seg_cursor] = gi as u32;
+                        seg_cursor += 1;
+                    }
+                }
+            }
+            for pad in seg_cursor..i_dst.len() {
+                i_dst[pad] = 0;
+            }
+            continue;
+        }
         let mut s = 0usize;
         while s < s_desc.vert_count {
             let c = (s_desc.vert_count - s).min(VERT_CHUNK);
@@ -931,6 +1086,9 @@ pub fn pack_unique_meshes_into(
     }
     let mut t_chunks = Vec::with_capacity(plan.pack_slices.len());
     for (si, s_desc) in plan.pack_slices.iter().enumerate() {
+        if s_desc.is_curve {
+            continue;
+        }
         let mut s = 0usize;
         while s < s_desc.tri_count {
             let c = (s_desc.tri_count - s).min(TRI_CHUNK);

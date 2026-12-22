@@ -15,8 +15,8 @@ use jolteon_cpu::oracle::probe_pixel;
 use jolteon_cpu::realtime::TemporalHistory;
 use jolteon_cpu::{render_contact_sheet, RenderOutput};
 use jolteon_ir::{
-    bake_facial_skin_maps, build_anatomical_eye_meshes_ex, generate_iris_texture,
-    generate_sclera_texture, generate_skin_pore_maps, hair_melanin_sigma_a,
+    bake_facial_skin_maps, build_anatomical_eye_meshes_ex, build_eye_adnexa_meshes,
+    generate_iris_maps, generate_sclera_texture, generate_skin_pore_maps, hair_melanin_sigma_a,
     hair_sigma_a_to_preview_albedo, kelvin_to_rgb, DecalAnchor, DecalLayer, DecalPreset,
     DenoiseMode, DisplaceSpec, EnvPreset, GrainKind, HairGroom, HairGroomConfig, Light, LightKind,
     Mat4, Material, OpenPbrParams, RenderConfig, RenderEngineKind, Scene, SceneObject,
@@ -884,7 +884,7 @@ impl Session {
                         let mesh_idx = self.scene.objects[oi].mesh_idx;
                         let xf = self.scene.objects[oi].transform;
                         let mesh = self.scene.meshes[mesh_idx].clone();
-                        groom.snap_to_surface(&mesh, xf, -0.0005, 0.0022);
+                        groom.snap_to_surface(&mesh, xf, -0.0005, 0.0036);
                     } else {
                         return Err(format!("hair_groom: snap target '{snap_name}' not found"));
                     }
@@ -943,9 +943,13 @@ impl Session {
                 let veins = args.f32_kw("veins").unwrap_or(0.38).clamp(0.0, 1.5);
                 let seed = args.f32_kw("seed").unwrap_or(1.0) as u32;
                 let caustics = args.bool_kw("caustics").unwrap_or(true);
+                let adnexa = args.bool_kw("adnexa").unwrap_or(true);
 
+                let (iris_alb, iris_nrm) = generate_iris_maps(512, iris_col, inner_col, seed);
                 let iris_tex_id = self.scene.textures.len() as u32;
-                self.scene.textures.push(generate_iris_texture(512, iris_col, inner_col, seed));
+                self.scene.textures.push(iris_alb);
+                let iris_nrm_id = self.scene.textures.len() as u32;
+                self.scene.textures.push(iris_nrm);
                 let sclera_tex_id = self.scene.textures.len() as u32;
                 self.scene.textures.push(generate_sclera_texture(512, veins, seed));
 
@@ -964,11 +968,13 @@ impl Session {
 
                 let mut iris_p = OpenPbrParams::default();
                 iris_p.base_color = [1.0, 1.0, 1.0];
-                iris_p.base_diffuse_roughness = 0.65;
-                iris_p.specular_roughness = 0.52;
-                iris_p.specular_weight = 0.18;
+                iris_p.base_diffuse_roughness = 0.62;
+                iris_p.specular_roughness = 0.44;
+                iris_p.specular_weight = 0.22;
                 let mut iris_m = Material::from_pbr("eye_iris_mat", iris_p);
                 iris_m.textures.base_color = Some(iris_tex_id);
+                iris_m.textures.normal = Some(iris_nrm_id);
+                iris_m.textures.normal_scale = 0.88;
                 let iris_mat = self.scene.add_material(iris_m);
 
                 let mut pupil_p = OpenPbrParams::default();
@@ -998,10 +1004,10 @@ impl Session {
                 } else {
                     Vec3::new(0.0, -1.0, 0.0)
                 };
-                // Eye local -Y = look_dir => local +Y = -look_dir; local +X = look_dir x +Z (or +Z x (+Y))
+                // Right-handed Z-up eyeball frame: local -Y = look_dir, local +X = character left (+X), local +Z = up (+Z).
                 let local_y = -look_dir;
                 let ref_up = if local_y.z.abs() > 0.98 { Vec3::X } else { Vec3::Z };
-                let local_x = ref_up.cross(local_y).normalize();
+                let local_x = local_y.cross(ref_up).normalize();
                 let local_z = local_x.cross(local_y).normalize();
                 let xf = Mat4 {
                     cols: [
@@ -1012,7 +1018,7 @@ impl Session {
                     ],
                 };
 
-                let mut objs = Vec::with_capacity(4);
+                let mut objs = Vec::with_capacity(6);
                 for (suffix, mesh, mat_id, is_hero) in [
                     ("sclera", m_sclera, sclera_mat, true),
                     ("iris", m_iris, iris_mat, false),
@@ -1025,6 +1031,62 @@ impl Session {
                     obj.material_override = Some(mat_id);
                     obj.is_hero = is_hero;
                     objs.push(self.scene.add_object(obj));
+                }
+
+                // Anatomical lacrimal caruncle + wet tear meniscus anchored to the eyelid socket (un-rotated by gaze!)
+                if adnexa {
+                    let side_hint = args
+                        .str_kw("side")
+                        .or_else(|| args.str_kw("replace"))
+                        .or_else(|| args.str_kw("at"))
+                        .unwrap_or(&alias)
+                        .to_ascii_lowercase();
+                    let medial_sgn = if side_hint.contains("left") || side_hint.ends_with("_l") {
+                        -1.0
+                    } else if side_hint.contains("right") || side_hint.ends_with("_r") {
+                        1.0
+                    } else if pos.x >= 0.0 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    let mut car_p = OpenPbrParams::default();
+                    car_p.base_color = [0.46, 0.17, 0.16];
+                    car_p.specular_roughness = 0.22;
+                    car_p.specular_ior = 1.38;
+                    car_p.coat_weight = 0.55;
+                    car_p.coat_roughness = 0.04;
+                    car_p.sss_weight = 0.85;
+                    car_p.sss_radius = [0.0042, 0.0014, 0.0010];
+                    car_p.sss_anisotropy = 0.65;
+                    let caruncle_mat = self.scene.add_material(Material::from_pbr("eye_caruncle_mat", car_p));
+
+                    let mut men_p = OpenPbrParams::default();
+                    men_p.base_color = [0.995, 0.998, 1.0];
+                    men_p.transmission_color = [0.995, 0.998, 1.0];
+                    men_p.transmission_weight = 0.99;
+                    men_p.specular_roughness = 0.015;
+                    men_p.specular_ior = 1.337;
+                    men_p.coat_weight = 0.85;
+                    men_p.coat_roughness = 0.012;
+                    men_p.transmission_depth = 0.08;
+                    let meniscus_mat = self.scene.add_material(Material::from_pbr("eye_tear_meniscus_mat", men_p));
+
+                    let (m_caruncle, m_meniscus) =
+                        build_eye_adnexa_meshes(r, medial_sgn, caruncle_mat, meniscus_mat);
+                    let socket_xf = Mat4::from_translation(pos);
+                    for (suffix, mesh, mat_id, casts_sh) in [
+                        ("caruncle", m_caruncle, caruncle_mat, true),
+                        ("tear_meniscus", m_meniscus, meniscus_mat, false),
+                    ] {
+                        let mid = self.scene.add_mesh(mesh);
+                        let mut obj = SceneObject::new(0, format!("{alias}_{suffix}"), mid);
+                        obj.set_transform(socket_xf);
+                        obj.material_override = Some(mat_id);
+                        obj.is_hero = false;
+                        obj.casts_shadow = casts_sh;
+                        objs.push(self.scene.add_object(obj));
+                    }
                 }
                 Ok(PipeTarget::Objects(objs))
             }
@@ -2098,10 +2160,12 @@ impl Session {
                         && !self.scene.meshes[mesh_idx].uvs.is_empty();
 
                     let mut mat = Material::preset("human_skin");
-                    mat.pbr.base_diffuse_roughness = args.f32_kw("diff_rough").unwrap_or(0.35);
-                    mat.pbr.specular_weight = args.f32_kw("spec").unwrap_or(0.68);
-                    mat.pbr.coat_weight = args.f32_kw("coat").unwrap_or(0.16);
-                    mat.pbr.coat_roughness = args.f32_kw("coat_rough").unwrap_or(0.22);
+                    mat.pbr.base_diffuse_roughness = args.f32_kw("diff_rough").unwrap_or(0.38);
+                    mat.pbr.specular_weight = args.f32_kw("spec").unwrap_or(0.58);
+                    mat.pbr.coat_weight = args.f32_kw("coat").unwrap_or(0.12);
+                    mat.pbr.coat_roughness = args.f32_kw("coat_rough").unwrap_or(0.28);
+                    mat.pbr.fuzz_weight = args.f32_kw("fuzz").unwrap_or(0.22).clamp(0.0, 1.0);
+                    mat.pbr.fuzz_roughness = args.f32_kw("fuzz_rough").unwrap_or(0.56).clamp(0.05, 1.0);
                     if let Some(sss) = args.f32_kw("sss") { mat.pbr.sss_weight = sss.clamp(0.0, 1.0); }
                     if let Some(sr) = args.vec3_kw("sss_radius_mm") {
                         mat.pbr.sss_radius = [sr[0] * 0.001, sr[1] * 0.001, sr[2] * 0.001];

@@ -123,26 +123,33 @@ fn worley_periodic(u: f32, v: f32, period: i32, seed: u32) -> (f32, f32) {
     (f1, f2)
 }
 
-/// Evaluate organic skin micro-relief height in `[0, 1]` (midlevel `0.5`) at seamless UV `(u, v)`:
-/// combines cellular dermal pores (`f1` dimples) + polygonal Langer-line skin micro-furrows (`f2 - f1`).
+/// Evaluate multi-scale sub-millimeter organic skin micro-relief height in `[0, 1]` (midlevel `0.5`)
+/// at seamless UV `(u, v)`: combines fine dermal pores (`f1`), crossed polygonal Langer-line skin
+/// tension micro-furrows (`f2 - f1`), and ultra-fine epidermal cellular grain.
 #[inline]
 fn skin_micro_height(u: f32, v: f32, pore_period: i32, groove_period: i32, wrinkle_amp: f32, seed: u32) -> f32 {
-    // 1. Primary pores (clustered circular dimples with subtle raised rim)
+    // 1. Primary dermal pores (tight sub-mm circular dimples with subtle raised collar)
     let (p1, p2) = worley_periodic(u, v, pore_period, seed);
-    let pore_dimple = (1.0 - smoothstep(0.0, 0.28, p1)).powf(1.55);
-    let cell_crease = 1.0 - smoothstep(0.0, 0.14, p2 - p1);
+    let pore_dimple = (1.0 - smoothstep(0.0, 0.22, p1)).powf(1.65);
+    let pore_rim = smoothstep(0.18, 0.28, p1) * (1.0 - smoothstep(0.28, 0.40, p1)) * 0.04;
+    let cell_crease = 1.0 - smoothstep(0.0, 0.11, p2 - p1);
 
-    // 2. Secondary micro-skin diamond Langer-line network (higher frequency, shallow crisp grooves)
-    let (g1, g2) = worley_periodic(u * 1.15 + v * 0.35, v * 1.15 - u * 0.35, groove_period, seed ^ 0x51A7);
-    let micro_furrow = 1.0 - smoothstep(0.0, 0.11, g2 - g1);
+    // 2. Secondary micro-skin diamond Langer-line network (diagonal crossed tension furrows)
+    let u_rot = u * 0.866 + v * 0.5;
+    let v_rot = v * 0.866 - u * 0.5;
+    let (g1, g2) = worley_periodic(u_rot, v_rot, groove_period, seed ^ 0x51A7);
+    let micro_furrow = 1.0 - smoothstep(0.0, 0.095, g2 - g1);
 
-    // 3. Fine dermal grain (smooth cellular pillow between furrows)
-    let pillow = smoothstep(0.04, 0.36, g1) * 0.12;
+    // 3. Tertiary fine epidermal cellular grain (breaks up waxy specular highlights!)
+    let grain_p = ((groove_period as f32 * 1.65).round() as i32).max(groove_period + 8);
+    let (m1, m2) = worley_periodic(u, v, grain_p, seed ^ 0xA3C9);
+    let micro_cell = smoothstep(0.05, 0.34, m1) * 0.09 - (1.0 - smoothstep(0.0, 0.09, m2 - m1)) * 0.05;
 
-    // 4. Optional subtle horizontal/organic micro-wrinkle wave
-    let w_wave = ((v * TAU * 8.0 + (u * TAU * 3.0).sin() * 0.5).sin() * 0.5 + 0.5) * wrinkle_amp;
+    // 4. Fine dermal pillow between Langer grooves + subtle horizontal micro-wrinkle wave
+    let pillow = smoothstep(0.04, 0.34, g1) * 0.10;
+    let w_wave = ((v * TAU * 10.0 + (u * TAU * 3.0).sin() * 0.45).sin() * 0.5 + 0.5) * wrinkle_amp;
 
-    (0.54 + pillow - 0.34 * pore_dimple - 0.14 * cell_crease - 0.12 * micro_furrow - 0.08 * w_wave).clamp(0.0, 1.0)
+    (0.53 + pillow + pore_rim + micro_cell - 0.30 * pore_dimple - 0.12 * cell_crease - 0.13 * micro_furrow - 0.06 * w_wave).clamp(0.0, 1.0)
 }
 
 /// Generate a seamless tileable human skin pore & micro-furrow texture triplet:
@@ -220,8 +227,21 @@ pub fn generate_iris_texture(
     inner_col: [f32; 3],
     seed: u32,
 ) -> Texture2D {
+    generate_iris_maps(size, iris_col, inner_col, seed).0
+}
+
+/// Generate a paired fibrous 3D human iris stroma `(albedo_srgb, tangent_normal_linear)` map set:
+/// organic radial collagen trabeculae, raised jagged collarette ridge, recessed Fuchs crypts,
+/// concentric contraction furrows, central heterochromia warmth, and softly feathered limbal ring.
+pub fn generate_iris_maps(
+    size: u32,
+    iris_col: [f32; 3],
+    inner_col: [f32; 3],
+    seed: u32,
+) -> (Texture2D, Texture2D) {
     let n = size.clamp(128, 1024);
     let mut px = vec![0u8; (n * n * 4) as usize];
+    let mut height = vec![0.5f32; (n * n) as usize];
     let s_off = (seed as f32) * 1.37;
     for py in 0..n {
         let dy = (py as f32 + 0.5) / n as f32 * 2.0 - 1.0;
@@ -229,33 +249,51 @@ pub fn generate_iris_texture(
             let dx = (px_i as f32 + 0.5) / n as f32 * 2.0 - 1.0;
             let rad = (dx * dx + dy * dy).sqrt().clamp(0.0, 1.0);
             let ang = dy.atan2(dx);
-            // Organic radial fiber bundles with angular distortion
-            let warp = (ang * 7.0 + s_off).sin() * 0.08 + (ang * 17.0 - s_off * 0.7).cos() * 0.04;
-            let f1 = (ang * 26.0 + warp * 14.0 + rad * 4.5).sin();
-            let f2 = (ang * 63.0 - rad * 10.5 + s_off).sin();
-            let f3 = (ang * 127.0 + rad * 18.0).sin();
-            let fibers = (0.58 + 0.24 * f1 + 0.14 * f2 + 0.09 * f3).clamp(0.14, 1.22);
+            // Multi-scale organic radial collagen trabeculae with subtle wave distortion
+            let warp = (ang * 7.0 + s_off).sin() * 0.085
+                + (ang * 17.0 - s_off * 0.7).cos() * 0.045
+                + (rad * 6.0 + ang * 3.0).sin() * 0.03;
+            let f1 = (ang * 28.0 + warp * 15.0 + rad * 5.0).sin();
+            let f2 = (ang * 67.0 - rad * 11.5 + s_off + warp * 8.0).sin();
+            let f3 = (ang * 139.0 + rad * 19.0 - s_off * 1.3).sin();
+            let f4 = (ang * 211.0 - rad * 26.0).sin();
+            let fiber_relief = 0.42 * f1 + 0.28 * f2 + 0.18 * f3 + 0.10 * f4;
+            let fibers = (0.58 + 0.26 * f1 + 0.15 * f2 + 0.09 * f3 + 0.05 * f4).clamp(0.14, 1.28);
 
-            // Jagged collarette ring around rad ~0.34
-            let coll_r = 0.34 + 0.045 * (ang * 11.0 + s_off).sin() + 0.02 * (ang * 23.0).cos();
-            let coll = (-((rad - coll_r) / 0.13).powi(2)).exp();
+            // Jagged raised collarette ridge around rad ~0.34
+            let coll_r = 0.34 + 0.048 * (ang * 11.0 + s_off).sin() + 0.022 * (ang * 23.0).cos();
+            let coll = (-((rad - coll_r) / 0.12).powi(2)).exp();
             let inner_zone = 1.0 - smoothstep(coll_r - 0.05, coll_r + 0.18, rad);
 
-            // Fuchs crypts (dark organic pockets just outside the collarette)
-            let c_noise = fbm3(Vec3::new((ang.cos() * 5.0) + rad * 4.0, (ang.sin() * 5.0) - rad * 4.0, s_off), 3, seed ^ 0x99);
-            let crypt_mask = smoothstep(0.58, 0.78, c_noise) * smoothstep(0.22, 0.40, rad) * (1.0 - smoothstep(0.68, 0.85, rad));
-            let crypt_atten = 1.0 - 0.52 * crypt_mask;
+            // Deep organic Fuchs crypt pockets right outside the collarette
+            let c_noise = fbm3(
+                Vec3::new((ang.cos() * 5.5) + rad * 4.5, (ang.sin() * 5.5) - rad * 4.5, s_off),
+                3,
+                seed ^ 0x99,
+            );
+            let crypt_mask = smoothstep(0.55, 0.76, c_noise)
+                * smoothstep(0.20, 0.38, rad)
+                * (1.0 - smoothstep(0.68, 0.86, rad));
+            let crypt_atten = 1.0 - 0.58 * crypt_mask;
 
-            // Subtle concentric contraction furrows in outer iris
-            let furrow = 1.0 - 0.14 * ((rad * 38.0).sin() * 0.5 + 0.5) * smoothstep(0.55, 0.82, rad);
+            // Subtle concentric contraction furrows in outer iris stroma
+            let furrow_wave = ((rad * 42.0 + warp * 2.5).sin() * 0.5 + 0.5) * smoothstep(0.54, 0.84, rad);
+            let furrow = 1.0 - 0.16 * furrow_wave;
 
-            // Dark limbal ring at outer edge + subtle shadow right at pupil rim
-            let limbus = 1.0 - smoothstep(0.76, 0.99, rad).powf(1.45) * 0.82;
-            let pupil_rim = 0.72 + 0.28 * smoothstep(0.0, 0.14, rad);
+            // Soft organic limbal ring feathering at outer edge + subtle pupil ruff shadow
+            let limbus_noise = 0.025 * (ang * 19.0 + s_off).sin();
+            let limbus = 1.0 - smoothstep(0.74 + limbus_noise, 0.99, rad).powf(1.38) * 0.84;
+            let pupil_rim = 0.68 + 0.32 * smoothstep(0.0, 0.14, rad);
+
+            // 3D iris stroma micro-height for tangent-space normal map (catches refracted MNEE caustics!)
+            let active_r = smoothstep(0.04, 0.15, rad) * (1.0 - smoothstep(0.84, 0.98, rad));
+            let h_val = 0.5
+                + active_r * (0.22 * fiber_relief + 0.24 * coll - 0.32 * crypt_mask - 0.08 * furrow_wave);
+            height[(py * n + px_i) as usize] = h_val.clamp(0.0, 1.0);
 
             let off = ((py * n + px_i) * 4) as usize;
             for c in 0..3 {
-                let heterochromia = (0.58 * coll + 0.45 * inner_zone).clamp(0.0, 0.85);
+                let heterochromia = (0.62 * coll + 0.48 * inner_zone).clamp(0.0, 0.88);
                 let base_c = iris_col[c] * (1.0 - heterochromia) + inner_col[c] * heterochromia;
                 let lin = (base_c * fibers * crypt_atten * furrow * limbus * pupil_rim).clamp(0.0, 1.0);
                 px[off + c] = (linear_to_srgb(lin) * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -263,7 +301,30 @@ pub fn generate_iris_texture(
             px[off + 3] = 255;
         }
     }
-    Texture2D::from_rgba8("eye_iris_tex", n, n, px, true)
+
+    // Derive crisp OpenGL tangent-space normal map for 3D iris collagen stroma
+    let mut nrm_px = vec![0u8; (n * n * 4) as usize];
+    let slope = 2.8 * (n as f32 / 512.0).clamp(0.75, 2.0);
+    for py in 0..n {
+        let ym = py.saturating_sub(1);
+        let yp = (py + 1).min(n - 1);
+        for px_i in 0..n {
+            let xm = px_i.saturating_sub(1);
+            let xp = (px_i + 1).min(n - 1);
+            let gx = (height[(py * n + xp) as usize] - height[(py * n + xm) as usize]) * slope;
+            let gy = (height[(yp * n + px_i) as usize] - height[(ym * n + px_i) as usize]) * slope;
+            let nrm = Vec3::new(-gx, -gy, 1.0).normalize();
+            let off = ((py * n + px_i) * 4) as usize;
+            nrm_px[off] = ((nrm.x * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            nrm_px[off + 1] = ((nrm.y * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            nrm_px[off + 2] = ((nrm.z * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            nrm_px[off + 3] = 255;
+        }
+    }
+    (
+        Texture2D::from_rgba8("eye_iris_tex", n, n, px, true),
+        Texture2D::from_rgba8("eye_iris_normal", n, n, nrm_px, false),
+    )
 }
 
 /// Generate a realistic off-white human sclera texture (`sRGB RGBA8`):
@@ -298,6 +359,9 @@ pub fn generate_sclera_texture(size: u32, vein_strength: f32, seed: u32) -> Text
 
             col = col.lerp(Vec3::new(0.78, 0.46, 0.42), (blush * 0.38).clamp(0.0, 0.55));
             col = col.lerp(Vec3::new(0.68, 0.24, 0.22), vein.clamp(0.0, 0.5));
+            // Subtle upper-eyelid ambient shadow gradient on superior sclera (ang.sin() > 0 = +Z up)
+            let upper_lid_ao = smoothstep(0.12, 0.88, ang.sin()) * (1.0 - smoothstep(0.18, 0.58, v));
+            col = col * (1.0 - 0.22 * upper_lid_ao);
 
             let off = ((py * n + px_i) * 4) as usize;
             px[off] = (linear_to_srgb(col.x.clamp(0.0, 1.0)) * 255.0).round() as u8;
@@ -411,12 +475,12 @@ pub fn bake_facial_skin_maps(
         }
     }
 
-    // Build reusable high-frequency tileable skin pore height field (256x256 seamless lookup) in parallel
+    // Build reusable high-frequency sub-millimeter skin pore + Langer-line height tile (512x512 seamless)
     let n_threads = std::thread::available_parallelism()
         .map(|t| t.get())
         .unwrap_or(4)
         .clamp(1, 16);
-    let tile_n = 256u32;
+    let tile_n = 512u32;
     let mut pore_tile_h = vec![0.5f32; (tile_n * tile_n) as usize];
     {
         let tile_rows_per = (tile_n as usize + n_threads - 1) / n_threads;
@@ -432,7 +496,7 @@ pub fn bake_facial_skin_maps(
                         for tx in 0..tile_n {
                             let tu = (tx as f32 + 0.5) / tile_n as f32;
                             chunk[row_off + tx as usize] =
-                                skin_micro_height(tu, tv, 14, 28, 0.28, seed ^ 0x4242);
+                                skin_micro_height(tu, tv, 26, 48, 0.20, seed ^ 0x4242);
                         }
                     }
                 });
@@ -580,36 +644,52 @@ pub fn bake_facial_skin_maps(
                                 let forehead_t = (1.0 - smoothstep(0.15, 0.72, ((lx / 0.58).powi(2) + ((lz - 0.58) / 0.34).powi(2)).sqrt()))
                                     * front_mask;
 
-                                // Apply anatomical color blends
-                                col = col.lerp(blush_v, (0.34 * cheek_blush + 0.32 * nose_tip + 0.24 * ear_mask).clamp(0.0, 0.52));
-                                col = col.lerp(cool_orbit_v, (0.34 * orbit_shadow).clamp(0.0, 0.40));
-                                col = col.lerp(brow_tint_v, (0.22 * brow_shade).clamp(0.0, 0.26));
-                                col = col.lerp(lip_v, (0.76 * lip_mask).clamp(0.0, 0.82));
-                                col = col * (1.0 - 0.38 * lip_crease - 0.55 * nostril_mask);
+                                // Subtle nasolabial fold & lower-lip/chin cleft warmth + depth
+                                let naso_line = (lx.abs() - (0.24 + 0.24 * (-(lz + 0.42)).clamp(0.0, 0.72))).abs();
+                                let naso_mask = (1.0 - smoothstep(0.02, 0.14, naso_line))
+                                    * smoothstep(-1.05, -0.82, lz)
+                                    * (1.0 - smoothstep(-0.48, -0.34, lz))
+                                    * front_mask;
+                                let chin_warmth = (1.0 - smoothstep(0.10, 0.42, ((lx / 0.34).powi(2) + ((lz + 1.38) / 0.22).powi(2)).sqrt()))
+                                    * front_mask;
 
-                                // 3. Multi-zone skin pores, fine under-eye/forehead lines, and subtle lip texture
+                                // Apply anatomical color blends (balanced capillary warmth; avoid painted nose blob)
+                                col = col.lerp(
+                                    blush_v,
+                                    (0.28 * cheek_blush + 0.18 * nose_tip + 0.10 * nose_bridge + 0.22 * ear_mask + 0.12 * chin_warmth)
+                                        .clamp(0.0, 0.44),
+                                );
+                                col = col.lerp(cool_orbit_v, (0.30 * orbit_shadow + 0.10 * naso_mask).clamp(0.0, 0.38));
+                                col = col.lerp(brow_tint_v, (0.18 * brow_shade).clamp(0.0, 0.22));
+                                col = col.lerp(lip_v, (0.82 * lip_mask).clamp(0.0, 0.86));
+                                col = col * (1.0 - 0.44 * lip_crease - 0.56 * nostril_mask - 0.06 * naso_mask);
+
+                                // 3. Multi-zone sub-mm skin pores, fine under-eye/forehead lines, and crisp vertical lip pleats
                                 let raw_pore = sample_pore_ref(u, v);
-                                // Natural sub-millimeter skin pores (stronger on nose/cheeks, delicate on forehead/eyelids)
-                                let pore_zone_amp = (0.45 + 0.42 * nose_tip + 0.28 * cheek_blush + 0.20 * forehead_t)
-                                    * (1.0 - 0.72 * lip_mask)
-                                    * (0.28 + 0.72 * eyelid_safe_mask);
-                                let lip_lines = ((lx * 135.0 + mottle_med * 3.5).sin() * 0.5 + 0.5) * 0.045 * lip_mask;
-                                let forehead_lines = ((lz * 54.0 + mottle_macro * 2.0).sin() * 0.5 + 0.5) * 0.04 * forehead_t;
+                                // Natural sub-millimeter skin pores (stronger on nose/malar cheeks, velvety on forehead/jaw)
+                                let pore_zone_amp = (0.42 + 0.48 * nose_tip + 0.32 * cheek_blush + 0.18 * forehead_t + 0.14 * chin_warmth)
+                                    * (1.0 - 0.78 * lip_mask)
+                                    * (0.25 + 0.75 * eyelid_safe_mask);
+                                let lip_pleat_a = ((lx * 155.0 + mottle_med * 4.0).sin() * 0.5 + 0.5).powf(2.2);
+                                let lip_pleat_b = ((lx * 290.0 - mottle_fine * 5.0).sin() * 0.5 + 0.5).powf(1.8);
+                                let lip_lines = (0.055 * lip_pleat_a + 0.025 * lip_pleat_b) * lip_mask;
+                                let forehead_lines = ((lz * 58.0 + mottle_macro * 2.2).sin() * 0.5 + 0.5) * 0.032 * forehead_t;
                                 pore_h = (0.5 + (raw_pore - 0.5) * pore_zone_amp - lip_lines - forehead_lines).clamp(0.0, 1.0);
                                 // Geometric displacement height zeroes out smoothly near eyelids and lips
                                 let disp_mask = eyelid_safe_mask * (1.0 - lip_mask) * smoothstep(-1.7, -1.2, lz);
                                 disp_h = 0.5 + (pore_h - 0.5) * disp_mask;
 
-                                // Very subtle pore-cavity micro-occlusion (skip lips so vermilion stays smooth!) & fine freckles
-                                let pore_ao = 1.0 - (0.52 - pore_h).clamp(0.0, 0.35) * 0.12 * (1.0 - lip_mask);
-                                let freckle_n = fbm3(wp * 210.0, 2, seed ^ 0xF1E4);
-                                let freckle = smoothstep(0.73, 0.85, freckle_n) * (cheek_blush + nose_bridge) * 0.14;
+                                // Subtle pore-cavity micro-occlusion (skip lips so vermilion stays plump) & organic freckles
+                                let pore_ao = 1.0 - (0.52 - pore_h).clamp(0.0, 0.35) * 0.10 * (1.0 - lip_mask);
+                                let freckle_n = fbm3(wp * 240.0, 2, seed ^ 0xF1E4);
+                                let freckle = smoothstep(0.74, 0.86, freckle_n) * (cheek_blush + nose_bridge) * 0.12;
                                 col = col * (pore_ao * (1.0 - freckle));
 
-                                // 4. Anatomical roughness map (oilier T-zone & moist lips, drier matte cheeks/neck)
-                                let t_oil = (0.90 * nose_tip + 0.68 * nose_bridge + 0.50 * forehead_t + 0.40 * cheek_blush).clamp(0.0, 1.0);
-                                let pore_rough_bump = (0.52 - pore_h).clamp(0.0, 0.35) * 0.22 * (1.0 - lip_mask);
-                                rough = (0.48 - 0.15 * t_oil - 0.24 * lip_mask + pore_rough_bump).clamp(0.20, 0.64);
+                                // 4. Zone-calibrated epidermal roughness (velvety matte cheeks/jaw 0.52, satin forehead 0.42,
+                                //    pore-broken T-zone/nose 0.34..0.44 avoiding waxy blobs, moist satin lips 0.26..0.32)
+                                let t_oil = (0.88 * nose_tip + 0.65 * nose_bridge + 0.46 * forehead_t + 0.24 * cheek_blush + 0.32 * chin_warmth).clamp(0.0, 1.0);
+                                let pore_rough_breakup = ((0.52 - raw_pore) * 0.32 + mottle_fine * 0.08) * (1.0 - lip_mask);
+                                rough = (0.53 - 0.15 * t_oil - 0.24 * lip_mask + pore_rough_breakup).clamp(0.24, 0.66);
                             }
 
                             let lo = lidx * 4;
@@ -731,7 +811,7 @@ pub fn bake_facial_skin_maps(
     // Derive crisp tangent-space OpenGL normal map & float32 displacement map in parallel
     let mut nrm_px = vec![0u8; total * 4];
     let mut h_f32 = vec![0.0f32; total * 4];
-    let slope = 1.85 * (nf / 1024.0).clamp(0.85, 2.0);
+    let slope = 1.60 * (nf / 1024.0).clamp(0.85, 2.0);
     {
         let h_ref = &height_scalar;
         let dh_ref = &disp_height_scalar;
@@ -798,9 +878,78 @@ mod tests {
         assert!(hmax - hmin > 0.25, "skin pore height range too flat: {hmin}..{hmax}");
         assert_eq!(nrm.rgba8.len(), 128 * 128 * 4);
         assert_eq!(mr.rgba8.len(), 128 * 128 * 4);
-        let iris = generate_iris_texture(128, [0.16, 0.36, 0.44], [0.62, 0.38, 0.12], 7);
+        let (iris, iris_nrm) = generate_iris_maps(128, [0.16, 0.36, 0.44], [0.62, 0.38, 0.12], 7);
         let sclera = generate_sclera_texture(128, 0.4, 7);
         assert_eq!(iris.rgba8.len(), 128 * 128 * 4);
+        assert_eq!(iris_nrm.rgba8.len(), 128 * 128 * 4);
+        assert!(!iris_nrm.is_srgb);
+        // Verify iris stroma normal map encodes real 3D fiber relief (non-flat XY, positive Z)
+        let mut max_xy = 0.0f32;
+        for px in iris_nrm.rgba8.chunks_exact(4) {
+            let nx = px[0] as f32 / 255.0 * 2.0 - 1.0;
+            let ny = px[1] as f32 / 255.0 * 2.0 - 1.0;
+            let nz = px[2] as f32 / 255.0 * 2.0 - 1.0;
+            assert!(nz > 0.15, "iris normal Z must point outward: {nz}");
+            max_xy = max_xy.max(nx.abs().max(ny.abs()));
+        }
+        assert!(max_xy > 0.12, "iris normal map must capture radial stroma relief: max_xy={max_xy}");
         assert_eq!(sclera.rgba8.len(), 128 * 128 * 4);
+
+        let (car, men) = crate::build_eye_adnexa_meshes(0.012, -1.0, 0, 1);
+        assert!(!car.indices.is_empty() && car.normals.len() == car.positions.len());
+        assert!(!men.indices.is_empty() && men.normals.len() == men.positions.len());
+        // Caruncle must sit medially (-X for left eye) and forward (-Y)
+        assert!(car.bounds.center().x < -0.006 && car.bounds.center().y < -0.004);
+    }
+
+    #[test]
+    fn displace_crack_free_capped_max_tris_has_zero_t_junctions() {
+        // Build a closed unit cube (12 tris) and force a tight `max_tris = 24` cap mid-refinement:
+        // every geometric edge MUST be shared by exactly 2 triangles (0 open T-junction edges!).
+        let mut m = Mesh { name: "cube".into(), ..Default::default() };
+        let corners = [
+            Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, -1.0, -1.0),
+            Vec3::new(1.0,  1.0, -1.0), Vec3::new(-1.0,  1.0, -1.0),
+            Vec3::new(-1.0, -1.0,  1.0), Vec3::new(1.0, -1.0,  1.0),
+            Vec3::new(1.0,  1.0,  1.0), Vec3::new(-1.0,  1.0,  1.0),
+        ];
+        m.positions.extend_from_slice(&corners);
+        m.indices = vec![
+            [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+            [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
+            [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+        ];
+        m.tri_materials = vec![0; m.indices.len()];
+        m.ensure_normals();
+        m.ensure_uvs();
+        let spec = crate::DisplaceSpec {
+            max_edge_m: 0.25,
+            max_tris: 24,
+            world_from_local: Mat4::IDENTITY,
+            detail: crate::SurfaceDetail::default(),
+            height_tex: None,
+            tex_amplitude_m: 0.0,
+            mapping: crate::TextureMapping::Uv,
+            uv_transform: crate::UvTransform::default(),
+            midlevel: 0.5,
+            smooth_subdiv: true,
+            vector_space: false,
+        };
+        m.displace_crack_free(&spec);
+        assert!(m.indices.len() > 12, "cube should refine under max_tris cap");
+        let quant = |p: Vec3| -> [i64; 3] {
+            [(p.x as f64 * 1e6).round() as i64, (p.y as f64 * 1e6).round() as i64, (p.z as f64 * 1e6).round() as i64]
+        };
+        let mut edge_counts: std::collections::HashMap<([i64; 3], [i64; 3]), u32> = std::collections::HashMap::new();
+        for &[a, b, c] in &m.indices {
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let ku = quant(m.positions[u as usize]);
+                let kv = quant(m.positions[v as usize]);
+                let key = if ku <= kv { (ku, kv) } else { (kv, ku) };
+                *edge_counts.entry(key).or_insert(0) += 1;
+            }
+        }
+        let open_edges = edge_counts.values().filter(|&&c| c != 2).count();
+        assert_eq!(open_edges, 0, "capped displace_crack_free must produce 0 T-junction open edges");
     }
 }

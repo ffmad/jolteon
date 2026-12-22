@@ -46,6 +46,9 @@ pub struct Mesh {
     pub provenance: Vec<ProvenanceRecord>,
     /// Per-triangle index into `provenance` (`u32::MAX` = no record). Empty when the mesh has none.
     pub tri_provenance: Vec<u32>,
+    /// Optional native 3D hair/fur polyline curve groom (enables Metal 3 hardware round curves on GPU
+    /// while keeping triangle fallback geometry for CPU / glTF export).
+    pub curves: Option<crate::HairGroom>,
 }
 
 /// One source face group as written by Sculta: persistent lineage (unique within its part),
@@ -345,7 +348,8 @@ impl Mesh {
         if max_e > 1e-5 {
             let max_e2 = max_e * max_e;
             for _pass in 0..6 {
-                if self.indices.len() >= max_tris {
+                let tri_budget_rem = max_tris.saturating_sub(self.indices.len());
+                if tri_budget_rem < 2 {
                     break;
                 }
                 let mut canon_by_key: HashMap<[i64; 3], (Vec3, Vec3)> =
@@ -357,12 +361,87 @@ impl Mesh {
                     let entry = canon_by_key.entry(k).or_insert((p, Vec3::ZERO));
                     entry.1 += self.normals[vi];
                 }
+                let mut key_all_smooth: HashMap<[i64; 3], bool> =
+                    HashMap::with_capacity(canon_by_key.len());
                 let mut v_canon: Vec<Vec3> = Vec::with_capacity(self.positions.len());
                 let mut v_weld_n: Vec<Vec3> = Vec::with_capacity(self.positions.len());
                 for (vi, &k) in v_keys.iter().enumerate() {
                     let (cp, nsum) = canon_by_key[&k];
+                    let wn = nsum.try_normalize().unwrap_or(self.normals[vi]);
                     v_canon.push(cp);
-                    v_weld_n.push(nsum.try_normalize().unwrap_or(self.normals[vi]));
+                    v_weld_n.push(wn);
+                    let smooth_here = wn.dot(self.normals[vi]) >= 0.90;
+                    key_all_smooth
+                        .entry(k)
+                        .and_modify(|s| *s &= smooth_here)
+                        .or_insert(smooth_here);
+                }
+
+                // Pass-atomic crack-free edge selection: collect ALL unique geometric edges exceeding
+                // `max_e`, sort longest-first, and commit a fixed edge set BEFORE splitting ANY
+                // triangle so every incident face across every UV/normal seam splits the exact same
+                // geometric edges at the exact same canonical 3D midpoint (zero T-junction pinholes!).
+                let canon_gkey = |ka: [i64; 3], kb: [i64; 3]| -> ([i64; 3], [i64; 3]) {
+                    if ka <= kb { (ka, kb) } else { (kb, ka) }
+                };
+                let mut candidate_edges: HashMap<([i64; 3], [i64; 3]), (f32, Vec3, Vec3, Vec3, Vec3)> =
+                    HashMap::new();
+                for &[i0, i1, i2] in &self.indices {
+                    for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
+                        let ka = v_keys[a as usize];
+                        let kb = v_keys[b as usize];
+                        if ka == kb {
+                            continue;
+                        }
+                        let pa = v_canon[a as usize];
+                        let pb = v_canon[b as usize];
+                        let d2 = (pb - pa).len_sq();
+                        if d2 <= max_e2 {
+                            continue;
+                        }
+                        let gk = canon_gkey(ka, kb);
+                        candidate_edges.entry(gk).or_insert_with(|| {
+                            if ka <= kb {
+                                (d2, pa, pb, v_weld_n[a as usize], v_weld_n[b as usize])
+                            } else {
+                                (d2, pb, pa, v_weld_n[b as usize], v_weld_n[a as usize])
+                            }
+                        });
+                    }
+                }
+                if candidate_edges.is_empty() {
+                    break;
+                }
+                // Splitting an edge adds <= 2 triangles (1 per adjacent face); sort longest-first
+                // if capping to `max_tris` so large triangles refine uniformly with 0 T-junctions.
+                let max_split_edges = (tri_budget_rem / 2).max(1);
+                let mut edge_list: Vec<(([i64; 3], [i64; 3]), f32, Vec3, Vec3, Vec3, Vec3)> =
+                    candidate_edges
+                        .into_iter()
+                        .map(|(gk, (d2, pa, pb, na, nb))| (gk, d2, pa, pb, na, nb))
+                        .collect();
+                if edge_list.len() > max_split_edges {
+                    edge_list.select_nth_unstable_by(max_split_edges, |x, y| {
+                        y.1.total_cmp(&x.1)
+                    });
+                    edge_list.truncate(max_split_edges);
+                }
+
+                let mut split_geom_mid: HashMap<([i64; 3], [i64; 3]), Vec3> =
+                    HashMap::with_capacity(edge_list.len());
+                for (gk, _, pa, pb, na_w, nb_w) in edge_list {
+                    let mid_lin = (pa + pb) * 0.5;
+                    let sm_a = key_all_smooth.get(&gk.0).copied().unwrap_or(false);
+                    let sm_b = key_all_smooth.get(&gk.1).copied().unwrap_or(false);
+                    let mid_pos = if spec.smooth_subdiv && sm_a && sm_b && na_w.dot(nb_w) >= 0.82 {
+                        let proj_a = mid_lin - na_w * (mid_lin - pa).dot(na_w);
+                        let proj_b = mid_lin - nb_w * (mid_lin - pb).dot(nb_w);
+                        let mid_phong = (proj_a + proj_b) * 0.5;
+                        mid_lin.lerp(mid_phong, 0.75)
+                    } else {
+                        mid_lin
+                    };
+                    split_geom_mid.insert(gk, mid_pos);
                 }
 
                 let mut attr_edge_mid: HashMap<(u32, u32), u32> = HashMap::new();
@@ -378,41 +457,18 @@ impl Mesh {
                 for (ti, &[i0, i1, i2]) in self.indices.iter().enumerate() {
                     let mat_id = self.tri_materials.get(ti).copied().unwrap_or(0);
                     let prov_id = if had_prov { self.tri_provenance[ti] } else { u32::MAX };
-                    let budget_ok = next_tris.len() + 4 <= max_tris + 4;
 
                     let mut split_edge = |a: u32, b: u32| -> Option<u32> {
-                        if !budget_ok {
-                            return None;
-                        }
-                        let pa = v_canon[a as usize];
-                        let pb = v_canon[b as usize];
-                        if (pb - pa).len_sq() <= max_e2 {
-                            return None;
-                        }
+                        let gk = canon_gkey(v_keys[a as usize], v_keys[b as usize]);
+                        let &mid_pos = split_geom_mid.get(&gk)?;
                         let key = if a < b { (a, b) } else { (b, a) };
                         if let Some(&mid) = attr_edge_mid.get(&key) {
                             return Some(mid);
                         }
-                        let mid_lin = (pa + pb) * 0.5;
                         let na_split = self.normals[a as usize];
                         let nb_split = self.normals[b as usize];
                         let na_w = v_weld_n[a as usize];
                         let nb_w = v_weld_n[b as usize];
-                        // Phong tangent-plane curved midpoint (Boubekeur & Alexa 2008):
-                        // Only curves across smooth organic edges whose welded normals agree with
-                        // split normals (preserving razor-sharp CAD creases and avoiding seam cracks).
-                        let mid_pos = if spec.smooth_subdiv
-                            && na_w.dot(nb_w) >= 0.82
-                            && na_w.dot(na_split) >= 0.90
-                            && nb_w.dot(nb_split) >= 0.90
-                        {
-                            let proj_a = mid_lin - na_w * (mid_lin - pa).dot(na_w);
-                            let proj_b = mid_lin - nb_w * (mid_lin - pb).dot(nb_w);
-                            let mid_phong = (proj_a + proj_b) * 0.5;
-                            mid_lin.lerp(mid_phong, 0.75)
-                        } else {
-                            mid_lin
-                        };
                         let mid_n = (na_split + nb_split)
                             .try_normalize()
                             .unwrap_or(na_split);
@@ -422,6 +478,7 @@ impl Mesh {
                         self.positions.push(mid_pos);
                         v_canon.push(mid_pos);
                         v_weld_n.push(mid_wn);
+                        v_keys.push(quant_pos(mid_pos));
                         self.normals.push(mid_n);
                         self.uvs.push(mid_uv);
                         if had_tangents {
