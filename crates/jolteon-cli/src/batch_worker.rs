@@ -3,6 +3,7 @@
 //! (meshes, textures, BLASes, rigid animation rig) resident across cameras and poses.
 //! Evaluates rigid node animations in memory with sub-millisecond TLAS-only updates,
 //! eliminating per-view process spawns and intermediate pose GLB churn.
+mod cinematic;
 use super::{BackendPref, FrameRenderer};
 use jolteon_cpu::basis::{
     prepare_basis_config, render_light_basis_with, write_light_basis_outputs,
@@ -404,6 +405,7 @@ struct LoadedModel {
 }
 
 struct WorkerState {
+    exposure: Option<cinematic::Shutter>,
     renderer: FrameRenderer,
     renderer_fingerprint: String,
     env_cache: HashMap<EnvKey, Arc<BakedEnv>>,
@@ -457,6 +459,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
 
     let (renderer_fp, binary_sha256) = compute_renderer_fingerprint(backend_name);
     let mut state = WorkerState {
+        exposure: None,
         renderer,
         renderer_fingerprint: renderer_fp.clone(),
         env_cache: HashMap::new(),
@@ -470,7 +473,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     let mut out = stdout.lock();
     let banner = if let Some(ref sha) = binary_sha256 {
         format!(
-            "{{\"ready\":true,\"paired_shadows_v1\":{},\"near_shadow_samples_v1\":{},\"version\":\"{}\",\"backend\":\"{}\",\"renderer_fingerprint\":\"{}\",\"binary_sha256\":\"{}\"}}",
+            "{{\"ready\":true,\"cinematic_lens_v1\":true,\"shutter_v1\":true,\"focus_depth_v1\":true,\"paired_shadows_v1\":{},\"near_shadow_samples_v1\":{},\"version\":\"{}\",\"backend\":\"{}\",\"renderer_fingerprint\":\"{}\",\"binary_sha256\":\"{}\"}}",
             backend_name == "metal",
             backend_name == "metal",
             json_escape(VERSION_STAMP),
@@ -480,7 +483,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         )
     } else {
         format!(
-            "{{\"ready\":true,\"paired_shadows_v1\":{},\"near_shadow_samples_v1\":{},\"version\":\"{}\",\"backend\":\"{}\",\"renderer_fingerprint\":\"{}\"}}",
+            "{{\"ready\":true,\"cinematic_lens_v1\":true,\"shutter_v1\":true,\"focus_depth_v1\":true,\"paired_shadows_v1\":{},\"near_shadow_samples_v1\":{},\"version\":\"{}\",\"backend\":\"{}\",\"renderer_fingerprint\":\"{}\"}}",
             backend_name == "metal",
             backend_name == "metal",
             json_escape(VERSION_STAMP),
@@ -550,7 +553,9 @@ fn resolve_env_preset(env_name: &str) -> Result<(EnvPreset, String), String> {
                 .unwrap_or_else(|_| p.to_path_buf())
                 .to_string_lossy()
                 .into_owned();
-            Ok((EnvPreset::Hdri(tex), format!("hdri:{key}")))
+            // A mounted lighting edit can replace HDR data in place.
+            let digest = hex_lower(&sha256_bytes(&bytes));
+            Ok((EnvPreset::Hdri(tex), format!("hdri:{key}:{digest}")))
         }
         _ => Err(format!(
             "env: unknown preset or unreadable image path '{trimmed}' (expected studio_soft, studio_3point, product_dark_rim, arch_overcast, clear_day_sky, golden_hour_sky, sky, or an existing .hdr/.exr/.png/.jpg file)"
@@ -567,6 +572,17 @@ impl WorkerState {
             rot_bits: settings.rotation_deg.to_bits(),
             bg_blur_bits: settings.bg_blur.to_bits(),
         };
+        // Rotating an HDRI over long timelines creates a unique cache key
+        // per pose. Bound the working set even for a persistent preview.
+        if !self.env_cache.contains_key(&key) {
+            let large = |k: &EnvKey| k.preset.starts_with("hdri:");
+            if large(&key) && self.env_cache.keys().filter(|k| large(k)).count() >= 2 {
+                self.env_cache.retain(|k, _| !large(k));
+            }
+            if self.env_cache.len() >= 16 {
+                self.env_cache.clear();
+            }
+        }
         let baked = self
             .env_cache
             .entry(key.clone())
@@ -576,6 +592,9 @@ impl WorkerState {
     }
 
     fn handle_line(&mut self, line: &str) -> Result<String, String> {
+        // Only a successfully accumulated sample may deposit the next
+        // shutter state. Parse errors and intervening commands discard it.
+        let previous = self.exposure.take();
         let req = parse_json(line)?;
         let cmd = req
             .get("cmd")
@@ -584,6 +603,9 @@ impl WorkerState {
         match cmd {
             "load" => self.cmd_load(&req),
             "mount" => self.cmd_mount(&req),
+            "render" if self.model.as_ref().is_some_and(|m| m.mounted.is_some()) => {
+                self.cmd_render_mounted(&req, previous)
+            }
             "render" => self.cmd_render(&req),
             "render_basis" => self.cmd_render_basis(&req),
             "ping" => Ok("{\"ok\":true}".to_string()),
@@ -900,9 +922,6 @@ impl WorkerState {
     }
 
     fn cmd_render(&mut self, req: &JVal) -> Result<String, String> {
-        if self.model.as_ref().is_some_and(|m| m.mounted.is_some()) {
-            return self.cmd_render_mounted(req);
-        }
         if req.get("paired_shadows").and_then(JVal::as_bool) == Some(true)
             || req.get("near_shadow_samples").is_some()
         {
@@ -974,6 +993,7 @@ impl WorkerState {
             cfg.denoise = match den {
                 "off" => DenoiseMode::Off,
                 "fast" => DenoiseMode::Fast3x3,
+                "oidn" | "hq" => DenoiseMode::Oidn,
                 _ => DenoiseMode::Atrous5x5,
             };
         }
@@ -984,10 +1004,20 @@ impl WorkerState {
             cfg.bloom_strength = st.get("bloom").and_then(JVal::as_f32).unwrap_or(0.0);
             cfg.transparent_bg = false;
 
-            let stage_size = st.get("size").and_then(JVal::as_f32).unwrap_or(6.0);
-            let ground = st.get("ground").and_then(JVal::as_vec3).unwrap_or([0.05, 0.065, 0.081]);
-            let rough = st.get("roughness").and_then(JVal::as_f32).unwrap_or(0.8);
-            let rot = st.get("rotation").and_then(JVal::as_f32).unwrap_or(0.0);
+            let m = self.model.as_mut().ok_or("render: no model loaded")?;
+            let mut base_b = Aabb::EMPTY;
+            for &oi in &m.subject_objs {
+                base_b.grow_aabb(m.scene.object_bounds(oi));
+            }
+            let auto_stage_size = if base_b.is_valid() {
+                (base_b.extent().len() * 8.0).clamp(1.2, 8.0)
+            } else {
+                4.0
+            };
+            let stage_size = st.get("size").and_then(JVal::as_f32).unwrap_or(auto_stage_size);
+            let ground = st.get("ground").and_then(JVal::as_vec3).unwrap_or([0.16, 0.175, 0.20]);
+            let rough = st.get("roughness").and_then(JVal::as_f32).unwrap_or(0.82);
+            let rot = st.get("rotation").and_then(JVal::as_f32).unwrap_or(az_opt.unwrap_or(0.0));
             let skey = StudioKey {
                 size_bits: stage_size.to_bits(),
                 ground_bits: [ground[0].to_bits(), ground[1].to_bits(), ground[2].to_bits()],
@@ -995,12 +1025,13 @@ impl WorkerState {
                 rot_bits: rot.to_bits(),
             };
 
-            let env_name = "arch_overcast";
+            let env_name = st.get("env").and_then(JVal::as_str).unwrap_or("studio_soft");
+            let (env_preset, env_cache_key) = resolve_env_preset(env_name)?;
             let mut env_settings = EnvConfig::default();
-            env_settings.preset = EnvPreset::ArchOvercast;
-            env_settings.exposure_ev = ev;
-            env_settings.bg_exposure_ev = -4.0;
-            let (_env_key, _baked_env) = self.get_or_build_env(&env_settings, env_name);
+            env_settings.preset = env_preset;
+            env_settings.exposure_ev = st.get("env_ev").and_then(JVal::as_f32).unwrap_or(ev - 0.5);
+            env_settings.bg_exposure_ev = st.get("bg_ev").and_then(JVal::as_f32).unwrap_or(-2.5);
+            let (_env_key, _baked_env) = self.get_or_build_env(&env_settings, &env_cache_key);
 
             let m = self.model.as_mut().ok_or("render: no model loaded")?;
             let rebuild_studio = m.studio_scene.is_none() || m.studio_key.as_ref() != Some(&skey);
@@ -1009,7 +1040,7 @@ impl WorkerState {
                 let mut pbr = OpenPbrParams::default();
                 pbr.base_color = ground;
                 pbr.specular_roughness = rough;
-                pbr.specular_weight = 0.25;
+                pbr.specular_weight = 0.18;
                 let mat_id = sc.add_material(Material::from_pbr("studio_cyc", pbr));
                 let mid = sc.add_mesh(make_studio_cyclorama("stage", stage_size));
                 let mut obj = SceneObject::new(0, "stage", mid);
@@ -1033,6 +1064,13 @@ impl WorkerState {
                 let pose_ref = pose.as_ref().map(|(c, s)| (c.as_str(), *s));
                 m.rig.apply_pose(sc, pose_ref)?;
                 m.studio_pose = pose_key.clone();
+                if m.rig.has_deformers() {
+                    #[cfg(feature = "gpu")]
+                    {
+                        m.gpu_studio = None;
+                        m.gpu_studio_env = None;
+                    }
+                }
             }
 
             // Compute posed subject bounds and aim all studio area lights identically to DSL `aim(subject, ...)`.
@@ -1041,6 +1079,7 @@ impl WorkerState {
                 target_b.grow_aabb(sc.object_bounds(oi));
             }
             let center = if target_b.is_valid() { target_b.center() } else { Vec3::ZERO };
+            let ext_len = if target_b.is_valid() { target_b.extent().len().max(0.05) } else { 0.25 };
             sc.lights.clear();
             if let Some(lights_arr) = st.get("lights").and_then(JVal::as_arr) {
                 for (li, lj) in lights_arr.iter().enumerate() {
@@ -1055,7 +1094,7 @@ impl WorkerState {
                     let pos_init = lj.get("pos").and_then(JVal::as_vec3).map(Vec3::from_array).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
                     let az = lj.get("az").and_then(JVal::as_f32).unwrap_or(38.0) * (PI / 180.0);
                     let el = lj.get("el").and_then(JVal::as_f32).unwrap_or(42.0) * (PI / 180.0);
-                    let dist = lj.get("dist").and_then(JVal::as_f32).unwrap_or((target_b.extent().len() * 2.2).max(4.0));
+                    let dist = lj.get("dist").and_then(JVal::as_f32).unwrap_or((ext_len * 2.2).max(0.6));
                     let mut light = Light::area_rect(
                         format!("light{li}"),
                         pos_init,
@@ -1070,13 +1109,48 @@ impl WorkerState {
                     light.dir = (center - light.pos).normalize();
                     sc.lights.push(light);
                 }
+            } else {
+                // Proportional broad 3-point softbox rig scaled to subject size:
+                // silky specular gradients, visible surface detail, grounded contact shadow, zero fireflies.
+                let cam_az = az_opt.unwrap_or(32.0);
+                let dist = (ext_len * 2.8).max(0.55);
+                let presets: [(&str, f32, f32, f32, f32, f32, f32); 3] = [
+                    ("key_softbox", cam_az + 38.0, 48.0, dist * 0.85, dist * 0.65, 5700.0, dist * dist * 8.5),
+                    ("fill_softbox", cam_az - 66.0, 30.0, dist * 1.05, dist * 0.78, 6600.0, dist * dist * 4.4),
+                    ("rim_softbox", cam_az + 148.0, 38.0, dist * 0.72, dist * 0.36, 6200.0, dist * dist * 5.2),
+                ];
+                for (name, laz_deg, lel_deg, sw, sh, temp, power) in presets {
+                    let laz = laz_deg * (PI / 180.0);
+                    let lel = lel_deg * (PI / 180.0);
+                    let offset = Vec3::new(laz.sin() * lel.cos(), -laz.cos() * lel.cos(), lel.sin()) * dist;
+                    let lpos = center + offset;
+                    let mut light = Light::area_rect(
+                        name.to_string(),
+                        lpos,
+                        center,
+                        sw,
+                        sh,
+                        kelvin_to_rgb(temp),
+                        power,
+                    );
+                    light.dir = (center - lpos).normalize();
+                    sc.lights.push(light);
+                }
             }
 
             sc.env = env_settings;
-            sc.camera.pos = Vec3::from_array(eye);
-            sc.camera.target = Vec3::from_array(target);
-            sc.camera.up = Vec3::Z;
-            sc.camera.fov_y_deg = fov;
+            if orbit_mode {
+                let aspect = width as f32 / height.max(1) as f32;
+                let az = az_opt.unwrap_or(32.0);
+                let el = el_opt.unwrap_or(20.0);
+                sc.camera.fov_y_deg = fov;
+                sc.camera.frame_aabb(target_b, fill, az, el, aspect);
+            } else {
+                sc.camera.pos = Vec3::from_array(eye);
+                sc.camera.target = Vec3::from_array(target);
+                sc.camera.up = Vec3::Z;
+                sc.camera.fov_y_deg = fov;
+            }
 
             let out_img: RenderOutput = match &self.renderer {
                 FrameRenderer::Cpu => render_scene(sc, &cfg),
@@ -1163,6 +1237,13 @@ impl WorkerState {
                 let pose_ref = pose.as_ref().map(|(c, s)| (c.as_str(), *s));
                 m.rig.apply_pose(&mut m.scene, pose_ref)?;
                 m.current_pose = pose_key;
+                if m.rig.has_deformers() {
+                    #[cfg(feature = "gpu")]
+                    {
+                        m.gpu_fast = None;
+                        m.gpu_fast_env = None;
+                    }
+                }
             }
             m.scene.env = env_settings;
             let b = m.scene.hero_bounds(cfg.include_collision_hulls, cfg.lod_level);
@@ -1349,6 +1430,13 @@ impl WorkerState {
             let pose_ref = pose.as_ref().map(|(c, s)| (c.as_str(), *s));
             m.rig.apply_pose(&mut m.scene, pose_ref)?;
             m.current_pose = pose_key;
+            if m.rig.has_deformers() {
+                #[cfg(feature = "gpu")]
+                {
+                    m.gpu_fast = None;
+                    m.gpu_fast_env = None;
+                }
+            }
         }
         m.scene.env = env_settings;
 
@@ -1502,7 +1590,9 @@ impl WorkerState {
         ))
     }
 
-    fn cmd_render_mounted(&mut self, req: &JVal) -> Result<String, String> {
+    fn cmd_render_mounted(
+        &mut self, req: &JVal, previous: Option<cinematic::Shutter>,
+    ) -> Result<String, String> {
         let t0 = Instant::now();
         let out_path = req
             .get("out")
@@ -1536,11 +1626,12 @@ impl WorkerState {
             Some(v) if !matches!(v, JVal::Null) => Some(parse_vec3_strict(v, "render.up_vec")?),
             _ => None,
         };
-        let fov = req
-            .get("fov")
-            .and_then(JVal::as_f32)
-            .filter(|v| v.is_finite() && *v >= 1.0 && *v <= 175.0)
-            .unwrap_or(45.0);
+        let focus_depth_out = req.get("focus_depth_out")
+            .map(|v| v.as_str().filter(|p| !p.is_empty()).ok_or("render: invalid focus_depth_out"))
+            .transpose()?;
+        if focus_depth_out.is_some_and(|p| p == out_path || Some(p) == depth_out || Some(p) == mask_out) {
+            return Err("render: focus_depth_out must be a distinct path".into());
+        }
 
         let strict = req.get("strict").and_then(JVal::as_bool).unwrap_or(true);
         let mut cfg = RenderConfig::default();
@@ -1570,6 +1661,10 @@ impl WorkerState {
         }
         if let Some(seed) = req.get("seed").and_then(JVal::as_usize) {
             cfg.seed = seed as u32;
+        }
+        if let Some(adaptive) = req.get("adaptive") {
+            cfg.adaptive_threshold = adaptive.as_f32().filter(|a| (0.0..=1.0).contains(a))
+                .ok_or("render: adaptive must be in [0, 1]")?;
         }
         if let Some(csm) = req.get("csm").and_then(JVal::as_usize) {
             cfg.csm_cascades = (csm as u32).clamp(1, 4);
@@ -1632,6 +1727,7 @@ impl WorkerState {
             cfg.denoise = match den {
                 "off" | "none" => DenoiseMode::Off,
                 "fast" | "3x3" => DenoiseMode::Fast3x3,
+                "oidn" | "hq" => DenoiseMode::Oidn,
                 _ => DenoiseMode::Atrous5x5,
             };
         }
@@ -1643,6 +1739,13 @@ impl WorkerState {
             .and_then(|m| m.mounted.as_ref())
             .ok_or("render: no mounted scene")?
             .up_is_yup;
+
+        let convert = |v| {
+            let p = Vec3::from_array(v);
+            if up_is_yup { Mat4::yup_to_zup().transform_vector(p) } else { p }
+        };
+        let camera = cinematic::camera(req, convert(eye_raw), convert(target_raw), up_raw.map(convert))?;
+        let exposure = cinematic::Shutter::start(previous, req, &cfg, out_path)?;
 
         let sun_spec = match req.get("sun") {
             Some(v) if !matches!(v, JVal::Null) => Some(parse_sun_spec(v, up_is_yup)?),
@@ -1969,36 +2072,7 @@ impl WorkerState {
         }
 
         // 3. Camera, env, and fog state on Scene.
-        let yup_to_zup = Mat4::yup_to_zup();
-        let eye_v = Vec3::from_array(eye_raw);
-        let target_v = Vec3::from_array(target_raw);
-        m.scene.camera.pos = if ms.up_is_yup {
-            yup_to_zup.transform_point(eye_v)
-        } else {
-            eye_v
-        };
-        m.scene.camera.target = if ms.up_is_yup {
-            yup_to_zup.transform_point(target_v)
-        } else {
-            target_v
-        };
-        m.scene.camera.up = match up_raw {
-            Some(u) => {
-                let uv = Vec3::from_array(u);
-                let conv = if ms.up_is_yup {
-                    yup_to_zup.transform_vector(uv)
-                } else {
-                    uv
-                };
-                if conv.len_sq() > 1e-12 {
-                    conv.normalize()
-                } else {
-                    Vec3::Z
-                }
-            }
-            None => Vec3::Z,
-        };
-        m.scene.camera.fov_y_deg = fov;
+        m.scene.camera = camera;
         m.scene.env = env_settings;
         m.scene.volume = vol_spec;
 
@@ -2007,9 +2081,20 @@ impl WorkerState {
         let mut lights_updated = false;
         let mut env_updated = false;
         let mut env_header_updated = false;
+        #[cfg(feature = "gpu")]
+        let mut geometry_uploaded = false;
+        #[cfg(not(feature = "gpu"))]
+        let geometry_uploaded = false;
 
         #[cfg(feature = "gpu")]
         if let FrameRenderer::Gpu { context, preference } = &self.renderer {
+            // Dynamic mount supports rigid per-instance TLAS updates on
+            // Metal. Other GPU backends must rebuild instead of silently
+            // rendering stale transforms. Mounted actors are rigid overrides.
+            if actors_changed && !cfg!(target_os = "macos") {
+                m.gpu_fast = None;
+                m.gpu_fast_env = None;
+            }
             if m.gpu_fast.is_none() {
                 match jolteon_gpu::GpuUploadedScene::upload_scene_dynamic(
                     context,
@@ -2022,6 +2107,7 @@ impl WorkerState {
                         m.gpu_fast = Some(u);
                         m.gpu_fast_env = Some(env_key.clone());
                         ms.gpu_vol = Some(vol_key.clone());
+                        geometry_uploaded = true;
                         tlas_updated = true;
                         lights_updated = true;
                         env_updated = true;
@@ -2043,10 +2129,19 @@ impl WorkerState {
                     lights_updated = true;
                 }
                 if m.gpu_fast_env.as_ref() != Some(&env_key) {
-                    gpu.update_env(context, &m.scene, &baked_env)?;
+                    // Lighting EV is baked into the pixels. Rotation, visible
+                    // background EV/blur, SH and fog are header-only changes.
+                    if m.gpu_fast_env.as_ref().is_some_and(|k| {
+                        k.preset == env_key.preset && k.ev_bits == env_key.ev_bits
+                    }) {
+                        gpu.update_env_header(context, &m.scene, &baked_env)?;
+                        env_header_updated = true;
+                    } else {
+                        gpu.update_env(context, &m.scene, &baked_env)?;
+                        env_updated = true;
+                    }
                     m.gpu_fast_env = Some(env_key.clone());
                     ms.gpu_vol = Some(vol_key.clone());
-                    env_updated = true;
                 } else if ms.gpu_vol.as_ref() != Some(&vol_key) {
                     gpu.update_env_header(context, &m.scene, &baked_env)?;
                     ms.gpu_vol = Some(vol_key.clone());
@@ -2066,7 +2161,17 @@ impl WorkerState {
         }
 
         let active_lights = m.scene.lights.len();
-        let out_img: RenderOutput = match &self.renderer {
+        #[cfg(feature = "gpu")]
+        let actual_backend = if m.gpu_fast.is_some() { jolteon_gpu::BACKEND_NAME } else { "cpu" };
+        #[cfg(not(feature = "gpu"))]
+        let actual_backend = "cpu";
+        let gpu_resident = actual_backend != "cpu";
+        let (engine, spp) = match cfg.engine {
+            RenderEngineKind::Path => ("pt", cfg.spp),
+            RenderEngineKind::Realtime => ("realtime", cfg.taa_frames),
+            RenderEngineKind::Fast => ("fast", if gpu_resident { cfg.taa_frames.max(4) } else { 1 }),
+        };
+        let mut out_img: RenderOutput = match &self.renderer {
             FrameRenderer::Cpu => render_scene(&m.scene, &cfg),
             #[cfg(feature = "gpu")]
             FrameRenderer::Gpu { context, .. } => {
@@ -2084,6 +2189,45 @@ impl WorkerState {
             }
         };
 
+        let frame_part = frame_idx.map(|f| format!(r#""frame":{f},"#)).unwrap_or_default();
+        let shutter_part = exposure.as_ref().map(cinematic::Shutter::info).unwrap_or_default();
+        let lens_active = cfg.engine == RenderEngineKind::Path && camera.aperture_radius() > 0.;
+        let frame_part = format!(
+            r#"{frame_part}{shutter_part}"engine":"{engine}","actual_backend":"{actual_backend}","spp":{spp},"gpu_resident":{gpu_resident},"geometry_uploaded":{geometry_uploaded},"lens_active":{lens_active},"focus":{},"fstop":{},"#,
+            camera.focus_distance, camera.f_stop
+        );
+        if let Some(mut shutter) = exposure {
+            if strict && !out_img.audit.strict_pass {
+                return Err(format!("strict shutter sample check failed: {}", out_img.summary));
+            }
+            match shutter.integrate(&mut out_img.buffers, &cfg, out_img.audit.strict_pass)? {
+                None => {
+                    let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let strict_pass = shutter.first_failure.is_none();
+                    self.exposure = Some(shutter);
+                    #[cfg(feature = "gpu")]
+                    self.gpu_scratch.recycle_buffers(out_img.buffers);
+                    return Ok(format!(
+                        r#"{{"ok":true,"accumulating":true,{frame_part}"strict_pass":{strict_pass},"render_ms":{render_ms:.3},"tlas_updated":{tlas_updated},"lights_updated":{lights_updated},"env_updated":{env_updated},"env_header_updated":{env_header_updated},"lights":{active_lights}}}"#
+                    ));
+                }
+                Some(image) => {
+                    out_img.rgba8 = image;
+                    out_img.audit = jolteon_cpu::oracle::audit_render_no_bvh(
+                        &m.scene, &out_img.buffers, &out_img.rgba8, &cfg, t0.elapsed().as_secs_f64() * 1000.0,
+                    );
+                    if let Some(i) = shutter.first_failure {
+                        out_img.audit.strict_pass = false;
+                        out_img.audit.failures.push(format!("shutter sample {i} failed audit"));
+                    }
+                    out_img.summary = out_img.audit.format_summary(&m.scene, &cfg)
+                        .replacen(" cpu:", &format!(" {actual_backend}(shutter):"), 1);
+                }
+            }
+        }
+        if let Some(p) = focus_depth_out {
+            cinematic::write_focus_depth(p, &out_img.buffers, &cfg, &m.scene.camera, gpu_resident)?;
+        }
         let w = cfg.width;
         let h = cfg.height;
         let rgba_slice = &out_img.rgba8;
@@ -2223,11 +2367,6 @@ impl WorkerState {
         #[cfg(feature = "gpu")]
         self.gpu_scratch.recycle_buffers(out_img.buffers);
         let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let frame_part = match frame_idx {
-            Some(f) => format!("\"frame\":{f},"),
-            None => String::new(),
-        };
-
         if strict && !strict_pass {
             return Ok(format!(
                 "{{\"ok\":false,\"strict_pass\":false,\"error\":\"strict render check failed\",{frame_part}\"render_ms\":{render_ms:.3},\"tlas_updated\":{tlas_updated},\"lights_updated\":{lights_updated},\"env_updated\":{env_updated},\"env_header_updated\":{env_header_updated},\"lights\":{active_lights},\"png_sha256\":\"{png_sha}\",\"summary\":\"{}\"}}",

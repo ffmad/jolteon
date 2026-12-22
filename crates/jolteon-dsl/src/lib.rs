@@ -8,18 +8,19 @@ use jolteon_cpu::encode::{encode_openexr, encode_png_rgba};
 use jolteon_cpu::fixtures::{
     make_box, make_cylinder, make_plane, make_sphere, make_studio_cyclorama, make_torus,
 };
-use jolteon_cpu::loaders::decode_image_rgba;
-use jolteon_cpu::loaders::load_scene_bytes;
+use jolteon_cpu::loaders::{decode_image_texture, load_scene_bytes};
 #[cfg(not(target_arch = "wasm32"))]
 use jolteon_cpu::loaders::load_scene_path;
 use jolteon_cpu::oracle::probe_pixel;
 use jolteon_cpu::realtime::TemporalHistory;
 use jolteon_cpu::{render_contact_sheet, RenderOutput};
 use jolteon_ir::{
+    build_anatomical_eye_meshes, hair_melanin_sigma_a, hair_sigma_a_to_preview_albedo,
     kelvin_to_rgb, DecalAnchor, DecalLayer, DecalPreset, DenoiseMode, DisplaceSpec, EnvPreset,
-    GrainKind, Light, LightKind, Mat4, Material, OpenPbrParams, RenderConfig, RenderEngineKind,
-    Scene, SceneObject, SurfaceDetail, Texture2D, TextureMapping, ToneMapper, UvTransform, Vec3,
-    WearSubstrate, PI,
+    GrainKind, HairGroom, HairGroomConfig, Light, LightKind, Mat4, Material, OpenPbrParams,
+    RenderConfig, RenderEngineKind, Scene, SceneObject, SurfaceDetail, Texture2D, TextureMapping,
+    ToneMapper, UvTransform, Vec3, WearSubstrate, LOBE_CAUSTIC_CASTER, LOBE_DOUBLE_SIDED,
+    LOBE_HAIR, PI,
 };
 use std::collections::BTreeMap;
 
@@ -29,19 +30,26 @@ pub fn spec_text() -> &'static str {
 Sources:
   import("path.glb|obj|stl|usda|blend", as="hero")
   box(sx, sy, sz, z0=) | sphere(r, z0=) | cyl(r, h, z0=) | torus(R, r, z0=) | plane(size)
+  hair_groom(center=(0,0,0), radii=(0.088,0.102,0.115), strands=10000, segs=10, clumps=72, length=0.22, root_r=0.00075, tip_r=0.00018, wave=0.0085, freq=2.2, clump=0.62, frizz=0.0022, gravity=0.85, part_x=0.02, sides=3, seed=1, save="out.hair")
+  hair_swatch(pos=(0,0,0), size=(0.14,0.03,0.28), strands=2400, segs=10, radius=0.0006, wave=0.006, sides=3, seed=1)
+  human_eye(radius=0.012, iris_color=(0.14,0.34,0.42), caustics=true, pos=(0,0,0))
   studio_cyclorama(size=20, color=(0.14,0.15,0.17), rough=0.85) | flag_card("neg", size=(0.4,0.4)) | aim(hero, az=-90, el=20, dist=0.18)
 Object Pipe (|):
-  mat("preset_or_name", from="existing_material", base=(r,g,b), metallic=, rough=, aniso=, ior=, trans=, dispersion=, bevel_mm=, finish="cast_stipple"|"bead_blast"|"foil_crinkle", bump_mm=, grain_mm=, smudge=, edge_wear=, wear_mm=, wear_bias=(x,y,z), substrate="auto"|"metal"|"polymer", cavity=, joint_grime=, joint_mm=, dust=, dust_color=, scratches=, scratch_mm=, collimated=(ax,ay,az), eyebox_deg=, speckle=, speckle_mm=, normal_map=, disp_map=, disp_mm=, triplanar_mm=, shader="..." or shader_file="path.surface", coat=, coat_rough=, fuzz=, irid=, emission=)
-  displace(mm=0.03, finish="cast_stipple", grain_mm=0.32, map="height.png", edge_mm=0.6, max_tris=180000)
+  mat("preset_or_name", from="existing_material", base=(r,g,b), metallic=, rough=, aniso=, ior=, trans=, caustics=, melanin=, redness=, tilt=, azimuth_rough=, hair_var=, dispersion=, sss=, sss_radius=(r,g,b), sss_radius_mm=(r,g,b), sss_aniso=, bevel_mm=, finish="cast_stipple"|"bead_blast"|"foil_crinkle", bump_mm=, grain_mm=, smudge=, edge_wear=, wear_mm=, wear_bias=(x,y,z), substrate="auto"|"metal"|"polymer", cavity=, joint_grime=, joint_mm=, dust=, dust_color=, scratches=, scratch_mm=, collimated=(ax,ay,az), eyebox_deg=, speckle=, speckle_mm=, normal_map=, disp_map=, disp_mm=, disp_midlevel=0.5, disp_smooth=true, disp_vector=false, triplanar_mm=, shader="..." or shader_file="path.surface", coat=, coat_rough=, fuzz=, irid=, emission=)
+  displace(mm=0.03, finish="cast_stipple", grain_mm=0.32, map="height.png|.exr", edge_mm=0.6, max_tris=180000, midlevel=0.5, smooth=true, vector=false)
   decal("anchor_name", map="art.png", preset="foil_sticker"|"silkscreen", peel=0.35, scuff=0.45, crinkle=0.45, thickness_mm=0.08, rough=0.32, opacity=1.0)
   Surface shaders: assignments to base, rough, metallic, coat, ior, dispersion, trans_color, emission; inputs pos, normal, uv. Example: grain=noise(pos*6); rough=0.1+0.5*grain
   place(x=, y=, z=) | ground(z=0) | move(x,y,z) | rot(rx,ry,rz) | scale(s)
   shadow_catcher(true|false) | hero(true|false) | camera_visible(true|false)
 Lighting & Environment:
   env("studio_soft"|"studio_3point"|"product_dark_rim"|"arch_overcast"|"clear_day_sky"|"golden_hour_sky"|"sky"|"path.exr|.hdr|.png|.jpg", ev=0, rot=0, bg_blur=0, bg_ev=0, sun_el=42, sun_az=35)
-  area_light("key", size=(2.5,1.5), ev=4.2 | power=W | lumens=lm | cd=cd, feather=0.6, spread=75, temp=5600, color=(r,g,b), pos=(x,y,z)) | aim(target, az=38, el=42, dist=5)
-  sun_light("sun", az=35, el=42, power=5.0 | lux=lx, temp=5800, angle=0.53)
-  point_light("fill", pos=(x,y,z), power=100 | lumens=lm | cd=cd, temp=6500, radius=0.1)
+  fog(density=0.02, color=(0.85,0.88,0.92), aniso=0.65, height=0, base=0, dist=60, emission=(0,0,0))
+  fire_sim(pos=(0,0,0), size=(1.28,1.28,1.92), res=48, steps=44, dt=0.024, density_scale=3.2, emission=0.9, albedo=(0.46,0.46,0.48), aniso=0.34, vorticity=4.5, seed=1, save="out.jvol")
+  smoke_sim(pos=(0,0,0), size=(1.28,1.28,1.92), res=48, steps=44, dt=0.024, density_scale=2.8, albedo=(0.82,0.84,0.87), aniso=0.42, vorticity=4.5, seed=1, save="out.jvol")
+  voxel_volume("path.jvol", density_scale=, emission=, albedo=, aniso=, temp_scale=) | fire_plume(...) | smoke_plume(...)
+  area_light("key", size=(2.5,1.5), ev=4.2 | power=W | lumens=lm | cd=cd, feather=0.6, spread=75, temp=5600, color=(r,g,b), pos=(x,y,z), group="key") | aim(target, az=38, el=42, dist=5) | link(obj) | exclude(obj) | shadow_link(obj) | shadow_exclude(obj)
+  sun_light("sun", az=35, el=42, power=5.0 | lux=lx, temp=5800, angle=0.53, group="sun")
+  point_light("fill", pos=(x,y,z), power=100 | lumens=lm | cd=cd, temp=6500, radius=0.1, group="fill")
   clear_lights()
   Units: 683 lm per render watt of luminance; cd is peak (on-axis) intensity; one intensity unit per light.
 Meter:
@@ -50,7 +58,7 @@ Meter:
 Camera & Render:
   focus(parts="a,b", tags="top,side", lineage=(3,7), context_spp=4, dilate=1) | focus(off)  # pt only: full spp where paths touch the focus (Sculta --provenance .glb)
   camera(fov=45, lens=, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z)) | frame(hero, fill=0.72, az=32, el=22) | focus_on(part)
-  render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, lens_dirt=0, dispersion=0, ssr=true, ssilvb=true, transparent=false, dark_field=false, crop=false, include_hulls=false, lod=0, seed=42, adaptive=0.02, strict=true)"#
+  render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, lens_dirt=0, dispersion=0, ssr=true, ssilvb=true, transparent=false, dark_field=false, crop=false, include_hulls=false, lod=0, seed=42, adaptive=0.02, light_groups=false, strict=true)"#
 }
 
 /// GBNF grammar for constrained decoding (`jolteon spec --gbnf`).
@@ -75,6 +83,10 @@ struct SessionSnapshot {
     scene: Scene,
     config: RenderConfig,
     vars: BTreeMap<String, Vec<usize>>,
+    next_link_bit: u8,
+    obj_link_bit: BTreeMap<usize, u8>,
+    next_shadow_bit: u8,
+    obj_shadow_bit: BTreeMap<usize, u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +101,10 @@ pub struct Session {
     pub scene: Scene,
     pub config: RenderConfig,
     pub vars: BTreeMap<String, Vec<usize>>,
+    next_link_bit: u8,
+    obj_link_bit: BTreeMap<usize, u8>,
+    next_shadow_bit: u8,
+    obj_shadow_bit: BTreeMap<usize, u8>,
     pub last_render: Option<RenderOutput>,
     pub last_probe_summary: Option<String>,
     pub temporal: TemporalHistory,
@@ -154,6 +170,13 @@ fn scene_env_fingerprint(scene: &Scene) -> u64 {
     mix(&mut h, scene.volume.emission.x.to_bits() as u64);
     mix(&mut h, scene.volume.emission.y.to_bits() as u64);
     mix(&mut h, scene.volume.emission.z.to_bits() as u64);
+    if let Some(ref vv) = scene.voxel_volume {
+        mix(&mut h, 0x564F_5845_4C31u64);
+        mix(&mut h, std::sync::Arc::as_ptr(vv) as usize as u64);
+        mix(&mut h, vv.density_scale.to_bits() as u64);
+        mix(&mut h, vv.emission_scale.to_bits() as u64);
+        mix(&mut h, vv.global_majorant.to_bits() as u64);
+    }
     match &scene.env.preset {
         EnvPreset::StudioSoft => mix(&mut h, 1),
         EnvPreset::Studio3Point => mix(&mut h, 2),
@@ -192,6 +215,10 @@ impl Session {
             scene: Scene::default(),
             config: RenderConfig::default(),
             vars: BTreeMap::new(),
+            next_link_bit: 1,
+            obj_link_bit: BTreeMap::new(),
+            next_shadow_bit: 1,
+            obj_shadow_bit: BTreeMap::new(),
             last_render: None,
             last_probe_summary: None,
             meter_notes: Vec::new(),
@@ -263,13 +290,53 @@ impl Session {
     }
 
     fn snapshot(&self) -> SessionSnapshot {
-        SessionSnapshot { scene: self.scene.clone(), config: self.config, vars: self.vars.clone() }
+        SessionSnapshot {
+            scene: self.scene.clone(),
+            config: self.config,
+            vars: self.vars.clone(),
+            next_link_bit: self.next_link_bit,
+            obj_link_bit: self.obj_link_bit.clone(),
+            next_shadow_bit: self.next_shadow_bit,
+            obj_shadow_bit: self.obj_shadow_bit.clone(),
+        }
     }
 
     fn restore(&mut self, snap: SessionSnapshot) {
         self.scene = snap.scene;
         self.config = snap.config;
         self.vars = snap.vars;
+        self.next_link_bit = snap.next_link_bit;
+        self.obj_link_bit = snap.obj_link_bit;
+        self.next_shadow_bit = snap.next_shadow_bit;
+        self.obj_shadow_bit = snap.obj_shadow_bit;
+    }
+
+    /// Tonemap each additive Light Group AOV using the session's active exposure/tonemapper.
+    pub fn export_light_group_pngs(&self) -> Vec<(String, Vec<u8>)> {
+        let Some(ref r) = self.last_render else {
+            return Vec::new();
+        };
+        let b = &r.buffers;
+        if b.light_groups.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(b.light_groups.len());
+        for (gi, gname) in b.light_group_names.iter().enumerate() {
+            if let Some(gbuf) = b.light_groups.get(gi) {
+                let mut tmp = jolteon_cpu::postfx::RenderBuffers::new(b.width, b.height, 0);
+                tmp.beauty = gbuf.clone();
+                tmp.alpha = b.alpha.clone();
+                let rgba = jolteon_cpu::postfx::resolve_to_rgba8(
+                    &tmp,
+                    self.config.tonemap,
+                    self.config.exposure_ev,
+                    false,
+                    self.config.transparent_bg,
+                );
+                out.push((gname.clone(), encode_png_rgba(b.width, b.height, &rgba)));
+            }
+        }
+        out
     }
 
     pub fn checkpoint(&mut self, tag: &str) {
@@ -775,6 +842,147 @@ impl Session {
                 let oi = self.spawn_obj(&alias, mid, &args, false);
                 Ok(PipeTarget::Objects(vec![oi]))
             }
+            "hair_groom" => {
+                let center = Vec3::from_array(args.vec3_kw("center").or_else(|| args.vec3_kw("pos")).unwrap_or([0.0, 0.0, 0.0]));
+                let radii = Vec3::from_array(args.vec3_kw("radii").unwrap_or([0.088, 0.102, 0.115]));
+                let mut cfg = HairGroomConfig::default();
+                if let Some(n) = args.f32_kw("strands") { cfg.num_strands = (n as usize).clamp(16, 120_000); }
+                if let Some(n) = args.f32_kw("segs") { cfg.segments_per_strand = (n as usize).clamp(3, 32); }
+                if let Some(n) = args.f32_kw("clumps") { cfg.num_clumps = (n as usize).clamp(1, 1024); }
+                if let Some(v) = args.f32_kw("length") { cfg.length = v.max(0.01); }
+                if let Some(v) = args.f32_kw("root_r") { cfg.root_radius = v.max(2e-5); }
+                if let Some(v) = args.f32_kw("tip_r") { cfg.tip_radius = v.max(1e-5); }
+                if let Some(v) = args.f32_kw("wave") { cfg.wave_amp = v.max(0.0); }
+                if let Some(v) = args.f32_kw("freq") { cfg.wave_freq = v.max(0.0); }
+                if let Some(v) = args.f32_kw("clump") { cfg.clump_strength = v.clamp(0.0, 1.0); }
+                if let Some(v) = args.f32_kw("frizz") { cfg.frizz = v.max(0.0); }
+                if let Some(v) = args.f32_kw("gravity") { cfg.gravity = v; }
+                if let Some(v) = args.f32_kw("part_x") { cfg.part_x = v; }
+                if let Some(v) = args.f32_kw("seed") { cfg.seed = v as u32; }
+                let sides = args.f32_kw("sides").unwrap_or(3.0) as u32;
+                let groom = HairGroom::from_head_ellipsoid(&alias, center, radii, &cfg);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(save_rel) = args.str_kw("save") {
+                    let save_path = self.base_dir.as_deref().unwrap_or(std::path::Path::new(".")).join(save_rel);
+                    std::fs::write(&save_path, groom.to_yuksel_hair())
+                        .map_err(|e| format!("write .hair '{}': {e}", save_path.display()))?;
+                }
+                let mat_id = self.scene.add_material(Material::preset("hair_brunette"));
+                let mid = self.scene.add_mesh(groom.to_mesh(mat_id, sides));
+                let mut obj = SceneObject::new(0, &alias, mid);
+                obj.material_override = Some(mat_id);
+                obj.is_hero = true;
+                let oi = self.scene.add_object(obj);
+                Ok(PipeTarget::Objects(vec![oi]))
+            }
+            "hair_swatch" => {
+                let pos = Vec3::from_array(args.vec3_kw("pos").unwrap_or([0.0, 0.0, 0.0]));
+                let sz = args.vec3_kw("size").unwrap_or([0.14, 0.03, 0.28]);
+                let strands = args.f32_kw("strands").unwrap_or(2400.0).clamp(8.0, 80_000.0) as usize;
+                let segs = args.f32_kw("segs").unwrap_or(10.0).clamp(2.0, 32.0) as usize;
+                let radius = args.f32_kw("radius").unwrap_or(0.0006).max(2e-5);
+                let wave = args.f32_kw("wave").unwrap_or(0.006).max(0.0);
+                let sides = args.f32_kw("sides").unwrap_or(3.0) as u32;
+                let seed = args.f32_kw("seed").unwrap_or(1.0) as u32;
+                let groom = HairGroom::swatch_lock(&alias, pos, sz[0], sz[1], sz[2], strands, segs, radius, wave, seed);
+                let mat_id = self.scene.add_material(Material::preset("hair_brunette"));
+                let mid = self.scene.add_mesh(groom.to_mesh(mat_id, sides));
+                let mut obj = SceneObject::new(0, &alias, mid);
+                obj.material_override = Some(mat_id);
+                obj.is_hero = true;
+                let oi = self.scene.add_object(obj);
+                Ok(PipeTarget::Objects(vec![oi]))
+            }
+            "human_eye" => {
+                let r = args.f32_kw("radius").or_else(|| args.f32_pos(0)).unwrap_or(0.012);
+                let pos = Vec3::from_array(args.vec3_kw("pos").unwrap_or([0.0, 0.0, 0.0]));
+                let iris_col = args.vec3_kw("iris_color").unwrap_or([0.16, 0.36, 0.44]);
+                let caustics = args.bool_kw("caustics").unwrap_or(true);
+
+                // Procedural 512x512 radial fibrous iris stroma texture (limbal ring + collarette + golden crypts)
+                let tex_sz = 512u32;
+                let mut iris_px = vec![0u8; (tex_sz * tex_sz * 4) as usize];
+                for py in 0..tex_sz {
+                    let dy = (py as f32 + 0.5) / tex_sz as f32 * 2.0 - 1.0;
+                    for px in 0..tex_sz {
+                        let dx = (px as f32 + 0.5) / tex_sz as f32 * 2.0 - 1.0;
+                        let rad = (dx * dx + dy * dy).sqrt().clamp(0.0, 1.0);
+                        let ang = dy.atan2(dx);
+                        let f1 = (ang * 24.0 + (ang * 7.0).sin() * 1.3 + rad * 5.0).sin();
+                        let f2 = (ang * 61.0 - rad * 9.0).sin();
+                        let f3 = (ang * 113.0 + rad * 15.0).sin();
+                        let fibers = (0.55 + 0.25 * f1 + 0.14 * f2 + 0.08 * f3).clamp(0.15, 1.15);
+                        let coll = (-((rad - 0.36) / 0.16).powi(2)).exp();
+                        let limbus = 1.0 - ((rad - 0.80) / 0.20).clamp(0.0, 1.0).powf(1.6) * 0.78;
+                        let warm_inner = [0.62f32, 0.38, 0.12];
+                        let mut rgb = [0.0f32; 3];
+                        for c in 0..3 {
+                            let base_c = iris_col[c] * (1.0 - 0.58 * coll) + warm_inner[c] * (0.58 * coll);
+                            rgb[c] = (base_c * fibers * limbus).clamp(0.0, 1.0);
+                        }
+                        let off = ((py * tex_sz + px) * 4) as usize;
+                        // Store as sRGB u8
+                        for c in 0..3 {
+                            iris_px[off + c] = (rgb[c].powf(1.0 / 2.2) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
+                        iris_px[off + 3] = 255;
+                    }
+                }
+                let iris_tex_id = self.scene.textures.len() as u32;
+                self.scene.textures.push(Texture2D::from_rgba8("eye_iris_tex", tex_sz, tex_sz, iris_px, true));
+
+                let mut sclera_p = OpenPbrParams::default();
+                sclera_p.base_color = [0.88, 0.84, 0.81];
+                sclera_p.specular_roughness = 0.16;
+                sclera_p.specular_ior = 1.40;
+                sclera_p.coat_weight = 0.85;
+                sclera_p.coat_roughness = 0.03;
+                sclera_p.sss_weight = 0.85;
+                sclera_p.sss_radius = [0.0036, 0.0018, 0.0012];
+                sclera_p.sss_anisotropy = 0.65;
+                let sclera_mat = self.scene.add_material(Material::from_pbr("eye_sclera_mat", sclera_p));
+
+                let mut iris_p = OpenPbrParams::default();
+                iris_p.base_color = [1.0, 1.0, 1.0];
+                iris_p.base_diffuse_roughness = 0.65;
+                iris_p.specular_roughness = 0.52;
+                iris_p.specular_weight = 0.18;
+                let mut iris_m = Material::from_pbr("eye_iris_mat", iris_p);
+                iris_m.textures.base_color = Some(iris_tex_id);
+                let iris_mat = self.scene.add_material(iris_m);
+
+                let mut pupil_p = OpenPbrParams::default();
+                pupil_p.base_color = [0.005, 0.005, 0.006];
+                pupil_p.specular_weight = 0.0;
+                pupil_p.specular_roughness = 0.9;
+                let pupil_mat = self.scene.add_material(Material::from_pbr("eye_pupil_mat", pupil_p));
+
+                let mut cornea_m = Material::preset("cornea");
+                if !caustics {
+                    cornea_m.pbr.flags &= !LOBE_CAUSTIC_CASTER;
+                    cornea_m.pbr.recompute_flags();
+                }
+                let cornea_mat = self.scene.add_material(cornea_m);
+
+                let (m_sclera, m_iris, m_cornea, m_pupil) =
+                    build_anatomical_eye_meshes(r, sclera_mat, iris_mat, cornea_mat, pupil_mat);
+                let xf = Mat4::from_translation(pos);
+                let mut objs = Vec::with_capacity(4);
+                for (suffix, mesh, mat_id, is_hero) in [
+                    ("sclera", m_sclera, sclera_mat, true),
+                    ("iris", m_iris, iris_mat, false),
+                    ("pupil", m_pupil, pupil_mat, false),
+                    ("cornea", m_cornea, cornea_mat, true),
+                ] {
+                    let mid = self.scene.add_mesh(mesh);
+                    let mut obj = SceneObject::new(0, format!("{alias}_{suffix}"), mid);
+                    obj.set_transform(xf);
+                    obj.material_override = Some(mat_id);
+                    obj.is_hero = is_hero;
+                    objs.push(self.scene.add_object(obj));
+                }
+                Ok(PipeTarget::Objects(objs))
+            }
             "studio_cyclorama" | "cyclorama" => {
                 let sz = args.f32_kw("size").or_else(|| args.f32_pos(0)).unwrap_or(20.0);
                 let col = args.vec3_kw("color").unwrap_or([0.14, 0.15, 0.17]);
@@ -881,6 +1089,75 @@ impl Session {
                 }
                 Ok(PipeTarget::None)
             }
+            cmd @ ("fire_sim" | "smoke_sim") => {
+                let with_fire = cmd == "fire_sim";
+                let mut scfg = jolteon_cpu::smoke_sim::SmokeSimConfig::default();
+                scfg.with_fire = with_fire;
+                if !with_fire {
+                    scfg.density_scale = 2.8;
+                    scfg.emission_scale = 0.0;
+                    scfg.albedo = Vec3::new(0.82, 0.84, 0.87);
+                    scfg.anisotropy = 0.42;
+                }
+                if let Some(p) = args.vec3_kw("pos") { scfg.center_base = Vec3::from_array(p); }
+                if let Some(s) = args.vec3_kw("size") { scfg.size = Vec3::from_array(s).max(Vec3::splat(0.05)); }
+                if let Some(r) = args.f32_kw("res") { scfg.res = (r.round() as u32).clamp(16, 128); }
+                if let Some(st) = args.f32_kw("steps") { scfg.steps = (st.round() as u32).clamp(1, 240); }
+                if let Some(dt) = args.f32_kw("dt") { scfg.dt = dt.clamp(0.002, 0.08); }
+                if let Some(ds) = args.f32_kw("density_scale").or_else(|| args.f32_kw("extinction")) { scfg.density_scale = ds.max(0.0); }
+                if let Some(em) = args.f32_kw("emission").or_else(|| args.f32_kw("emission_scale")) { scfg.emission_scale = em.max(0.0); }
+                if let Some(al) = args.vec3_kw("albedo").or_else(|| args.vec3_kw("color")) { scfg.albedo = Vec3::from_array(al).clamp(0.0, 1.0); }
+                if let Some(g) = args.f32_kw("aniso").or_else(|| args.f32_kw("anisotropy")) { scfg.anisotropy = g.clamp(-0.95, 0.95); }
+                if let Some(v) = args.f32_kw("vorticity") { scfg.vorticity = v.clamp(0.0, 20.0); }
+                if let Some(sd) = args.f32_kw("seed") { scfg.seed = sd.max(0.0) as u32; }
+                let vol = jolteon_cpu::smoke_sim::simulate_smoke_or_fire(scfg);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(save_path) = args.str_kw("save") {
+                    let out_p = self.base_dir.as_deref().unwrap_or(std::path::Path::new(".")).join(save_path);
+                    std::fs::write(&out_p, vol.to_jvol_bytes())
+                        .map_err(|e| format!("save .jvol '{}': {e}", out_p.display()))?;
+                }
+                self.scene.voxel_volume = Some(std::sync::Arc::new(vol));
+                Ok(PipeTarget::None)
+            }
+            cmd @ ("fire_plume" | "smoke_plume") => {
+                let with_fire = cmd == "fire_plume";
+                let pos = Vec3::from_array(args.vec3_kw("pos").unwrap_or([0.0, 0.0, 0.0]));
+                let size = Vec3::from_array(args.vec3_kw("size").unwrap_or([1.2, 1.2, 1.8])).max(Vec3::splat(0.05));
+                let res = args.f32_kw("res").map_or(48u32, |r| (r.round() as u32).clamp(16, 128));
+                let seed = args.f32_kw("seed").map_or(1u32, |s| s.max(0.0) as u32);
+                let mut vol = jolteon_ir::VoxelVolume::procedural_fire_plume(pos, size, res, seed, with_fire);
+                if let Some(ds) = args.f32_kw("density_scale").or_else(|| args.f32_kw("extinction")) { vol.density_scale = ds.max(0.0); }
+                if let Some(em) = args.f32_kw("emission").or_else(|| args.f32_kw("emission_scale")) { vol.emission_scale = em.max(0.0); }
+                if let Some(al) = args.vec3_kw("albedo").or_else(|| args.vec3_kw("color")) { vol.albedo = Vec3::from_array(al).clamp(0.0, 1.0); }
+                if let Some(g) = args.f32_kw("aniso").or_else(|| args.f32_kw("anisotropy")) { vol.anisotropy = g.clamp(-0.95, 0.95); }
+                vol.rebuild_majorants();
+                self.scene.voxel_volume = Some(std::sync::Arc::new(vol));
+                Ok(PipeTarget::None)
+            }
+            "voxel_volume" => {
+                let path_str = args.str_pos(0).or_else(|| args.str_kw("path"))
+                    .ok_or_else(|| "voxel_volume requires a .jvol file path".to_string())?;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let p = self.base_dir.as_deref().unwrap_or(std::path::Path::new(".")).join(path_str);
+                    let bytes = std::fs::read(&p).map_err(|e| format!("read '{}': {e}", p.display()))?;
+                    let mut vol = jolteon_ir::VoxelVolume::from_jvol_bytes(&bytes)?;
+                    if let Some(ds) = args.f32_kw("density_scale").or_else(|| args.f32_kw("extinction")) { vol.density_scale = ds.max(0.0); }
+                    if let Some(em) = args.f32_kw("emission").or_else(|| args.f32_kw("emission_scale")) { vol.emission_scale = em.max(0.0); }
+                    if let Some(al) = args.vec3_kw("albedo").or_else(|| args.vec3_kw("color")) { vol.albedo = Vec3::from_array(al).clamp(0.0, 1.0); }
+                    if let Some(g) = args.f32_kw("aniso").or_else(|| args.f32_kw("anisotropy")) { vol.anisotropy = g.clamp(-0.95, 0.95); }
+                    if let Some(ts) = args.f32_kw("temp_scale") { vol.temperature_scale = ts.max(0.0); }
+                    vol.rebuild_majorants();
+                    self.scene.voxel_volume = Some(std::sync::Arc::new(vol));
+                    Ok(PipeTarget::None)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = path_str;
+                    Err("voxel_volume file loading requires a native filesystem".to_string())
+                }
+            }
             "area_light" => {
                 let lname = args.str_pos(0).or_else(|| args.str_kw("name")).unwrap_or("area");
                 let sz = args.vec2_kw("size").unwrap_or([2.0, 2.0]);
@@ -912,6 +1189,9 @@ impl Session {
                 if let Some(vc) = args.bool_kw("camera_visible") {
                     light.visible_camera = vc;
                 }
+                if let Some(g) = args.str_kw("group") {
+                    light.group = Some(g.to_string());
+                }
                 apply_photometric(&mut light, &args, &["power", "ev", "lumens", "cd"])?;
                 let li = self.scene.lights.len();
                 self.scene.lights.push(light);
@@ -928,6 +1208,9 @@ impl Session {
                 let power = args.f32_kw("power").unwrap_or(4.5);
                 let angle = args.f32_kw("angle").unwrap_or(0.53);
                 let mut light = Light::sun(lname, dir_to_sun, col, power, angle);
+                if let Some(g) = args.str_kw("group") {
+                    light.group = Some(g.to_string());
+                }
                 apply_photometric(&mut light, &args, &["power", "lux"])?;
                 let li = self.scene.lights.len();
                 self.scene.lights.push(light);
@@ -942,6 +1225,9 @@ impl Session {
                 let power = args.f32_kw("power").unwrap_or(150.0);
                 let radius = args.f32_kw("radius").unwrap_or(0.05);
                 let mut light = Light::point(lname, pos, col, power, radius);
+                if let Some(g) = args.str_kw("group") {
+                    light.group = Some(g.to_string());
+                }
                 apply_photometric(&mut light, &args, &["power", "lumens", "cd"])?;
                 let li = self.scene.lights.len();
                 self.scene.lights.push(light);
@@ -1109,6 +1395,7 @@ impl Session {
                     self.config.denoise = match d.to_ascii_lowercase().as_str() {
                         "off" | "none" => DenoiseMode::Off,
                         "fast" | "3x3" => DenoiseMode::Fast3x3,
+                        "oidn" | "hq" => DenoiseMode::Oidn,
                         _ => DenoiseMode::Atrous5x5,
                     };
                 }
@@ -1129,6 +1416,7 @@ impl Session {
                 if let Some(ih) = args.bool_kw("include_hulls") { self.config.include_collision_hulls = ih; }
                 if let Some(lod) = args.f32_kw("lod") { self.config.lod_level = lod as u8; }
                 if let Some(seed) = args.f32_kw("seed") { self.config.seed = seed as u32; }
+                if let Some(lg) = args.bool_kw("light_groups") { self.config.output_light_groups = lg; }
                 if let Some(st) = args.bool_kw("strict") { self.config.strict = st; }
                 *did_render = true;
                 Ok(PipeTarget::None)
@@ -1180,6 +1468,54 @@ impl Session {
                 if let Some(cr) = args.f32_kw("coat_rough") { mat.pbr.coat_roughness = cr; }
                 if let Some(fz) = args.f32_kw("fuzz").or_else(|| args.f32_kw("sheen")) { mat.pbr.fuzz_weight = fz; }
                 if let Some(ir) = args.f32_kw("irid") { mat.pbr.thin_film_weight = ir; }
+                if let Some(sss) = args.f32_kw("sss").or_else(|| args.f32_kw("subsurface")) {
+                    mat.pbr.sss_weight = sss.clamp(0.0, 1.0);
+                }
+                if let Some(r_mm) = args.vec3_kw("sss_radius_mm") {
+                    mat.pbr.sss_radius = [
+                        (r_mm[0] * 0.001).max(0.0),
+                        (r_mm[1] * 0.001).max(0.0),
+                        (r_mm[2] * 0.001).max(0.0),
+                    ];
+                } else if let Some(r_mm) = args.f32_kw("sss_radius_mm") {
+                    let v = (r_mm * 0.001).max(0.0);
+                    mat.pbr.sss_radius = [v, v, v];
+                } else if let Some(r) = args.vec3_kw("sss_radius") {
+                    mat.pbr.sss_radius = [r[0].max(0.0), r[1].max(0.0), r[2].max(0.0)];
+                } else if let Some(r) = args.f32_kw("sss_radius") {
+                    let v = r.max(0.0);
+                    mat.pbr.sss_radius = [v, v, v];
+                }
+                if let Some(g) = args.f32_kw("sss_aniso").or_else(|| args.f32_kw("sss_anisotropy")) {
+                    mat.pbr.sss_anisotropy = g.clamp(-0.9, 0.9);
+                }
+                if let Some(c) = args.bool_kw("caustics") {
+                    if c {
+                        mat.pbr.flags |= LOBE_CAUSTIC_CASTER;
+                    } else {
+                        mat.pbr.flags &= !LOBE_CAUSTIC_CASTER;
+                    }
+                }
+                if args.f32_kw("melanin").is_some() || (mat.pbr.flags & LOBE_HAIR) != 0 {
+                    mat.pbr.flags |= LOBE_HAIR | LOBE_DOUBLE_SIDED;
+                    if let Some(bn) = args.f32_kw("azimuth_rough").or_else(|| args.f32_kw("beta_n")) {
+                        mat.pbr.coat_roughness = bn.clamp(0.05, 1.0);
+                    }
+                    if let Some(tilt_deg) = args.f32_kw("tilt") {
+                        mat.pbr.sss_anisotropy = tilt_deg.clamp(-12.0, 12.0).to_radians();
+                    }
+                    if let Some(hv) = args.f32_kw("hair_var") {
+                        mat.pbr.coat_weight = hv.clamp(0.0, 1.0);
+                    }
+                    if let Some(mel) = args.f32_kw("melanin") {
+                        let red = args.f32_kw("redness").unwrap_or(0.28);
+                        let tint = Vec3::from_array(args.vec3_kw("tint").unwrap_or([1.0, 1.0, 1.0]));
+                        let bn = mat.pbr.coat_roughness.clamp(0.05, 1.0);
+                        let sa = hair_melanin_sigma_a(mel, red, tint, bn);
+                        mat.pbr.sss_radius = sa.to_array();
+                        mat.pbr.base_color = hair_sigma_a_to_preview_albedo(sa, bn).to_array();
+                    }
+                }
                 if let Some(em) = args.f32_kw("emission") { mat.pbr.emission_luminance = em; }
                 if let Some(ec) = args.vec3_kw("emission_color") { mat.pbr.emission_color = ec; }
                 if let Some(arg) = args.kw.get("dispersion") {
@@ -1352,6 +1688,10 @@ impl Session {
                 let mat_uv_xform = mat.textures.uv_transform;
                 let disp_amp = mat.textures.displacement_scale;
                 let disp_edge_m = args.f32_kw("disp_edge_mm").unwrap_or(0.65) * 0.001;
+                let disp_midlevel = args.f32_kw("disp_midlevel").unwrap_or(0.5);
+                let disp_smooth = args.bool_kw("disp_smooth").unwrap_or(true);
+                let disp_vector = args.bool_kw("disp_vector").unwrap_or(false);
+                let disp_max_tris = args.f32_kw("disp_max_tris").unwrap_or(200_000.0).max(100.0) as usize;
 
                 mat.pbr.recompute_flags();
                 let mid = self.scene.add_material(mat);
@@ -1364,12 +1704,15 @@ impl Session {
                     self.apply_displacement_to_objects(
                         ids,
                         disp_edge_m,
-                        200_000,
+                        disp_max_tris,
                         SurfaceDetail::default(),
                         auto_disp_tex,
                         disp_amp,
                         mat_mapping,
                         mat_uv_xform,
+                        disp_midlevel,
+                        disp_smooth,
+                        disp_vector,
                     );
                 } else if args.bool_kw("displace_grain") == Some(true)
                     && mat_detail.has_procedural_grain()
@@ -1377,12 +1720,15 @@ impl Session {
                     self.apply_displacement_to_objects(
                         ids,
                         disp_edge_m,
-                        200_000,
+                        disp_max_tris,
                         mat_detail,
                         None,
                         0.0,
                         mat_mapping,
                         mat_uv_xform,
+                        0.5,
+                        disp_smooth,
+                        false,
                     );
                 }
                 Ok(())
@@ -1429,9 +1775,13 @@ impl Session {
                 }
                 let edge_m = args.f32_kw("edge_mm").unwrap_or(0.65) * 0.001;
                 let max_tris = args.f32_kw("max_tris").unwrap_or(200_000.0).max(100.0) as usize;
+                let midlevel = args.f32_kw("midlevel").unwrap_or(0.5);
+                let smooth_subdiv = args.bool_kw("smooth").unwrap_or(true);
+                let vector_space = args.bool_kw("vector").unwrap_or(false);
                 let tex_amp = if tex_id.is_some() { amp_m } else { 0.0 };
                 self.apply_displacement_to_objects(
                     ids, edge_m, max_tris, det, tex_id, tex_amp, mapping, uv_xform,
+                    midlevel, smooth_subdiv, vector_space,
                 );
                 Ok(())
             }
@@ -1565,6 +1915,45 @@ impl Session {
                 }
                 Ok(())
             }
+            ("group", PipeTarget::Light(li)) => {
+                let gname = args
+                    .str_pos(0)
+                    .or_else(|| args.ident_pos(0))
+                    .or_else(|| args.str_kw("name"))
+                    .ok_or_else(|| "group() requires a light group name".to_string())?;
+                if let Some(light) = self.scene.lights.get_mut(*li) {
+                    light.group = Some(gname.to_string());
+                }
+                Ok(())
+            }
+            ("link" | "exclude" | "shadow_link" | "shadow_exclude", PipeTarget::Light(li)) => {
+                let targets = self.resolve_link_targets(&args)?;
+                if targets.is_empty() {
+                    return Err(format!("{fname}() matched no scene objects"));
+                }
+                let is_shadow = fname.starts_with("shadow_");
+                let is_exclude = fname.ends_with("exclude");
+                let mut mask = 0u32;
+                for oi in targets {
+                    let bit = if is_shadow {
+                        self.ensure_obj_shadow_bit(oi)
+                    } else {
+                        self.ensure_obj_link_bit(oi)
+                    };
+                    mask |= 1u32 << bit;
+                }
+                if let Some(light) = self.scene.lights.get_mut(*li) {
+                    let dst = if is_shadow { &mut light.shadow_link_mask } else { &mut light.light_link_mask };
+                    if is_exclude {
+                        *dst &= !mask;
+                    } else if *dst == u32::MAX {
+                        *dst = mask;
+                    } else {
+                        *dst |= mask;
+                    }
+                }
+                Ok(())
+            }
             ("frame", PipeTarget::Camera) => {
                 let target_b = self.resolve_bounds(args.ident_pos(0));
                 let fill = args.f32_kw("fill").unwrap_or(0.72);
@@ -1588,6 +1977,73 @@ impl Session {
             }
             _ => Err(format!("pipe stage '{fname}' not applicable to target")),
         }
+    }
+
+    fn resolve_link_targets(&self, args: &CallArgs) -> Result<Vec<usize>, String> {
+        let mut out = Vec::new();
+        let mut resolve_one = |name: &str| {
+            if let Some(ids) = self.vars.get(name) {
+                for &oi in ids {
+                    if !out.contains(&oi) { out.push(oi); }
+                }
+                return;
+            }
+            for (oi, o) in self.scene.objects.iter().enumerate() {
+                if o.name == name || o.name.ends_with(&format!("_{name}")) {
+                    if !out.contains(&oi) { out.push(oi); }
+                }
+            }
+        };
+        for v in &args.pos {
+            match v {
+                ArgVal::Ident(s) | ArgVal::Str(s) => {
+                    for tok in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                        resolve_one(tok);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = args.str_kw("targets").or_else(|| args.str_kw("objs")) {
+            for tok in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                resolve_one(tok);
+            }
+        }
+        Ok(out)
+    }
+
+    fn ensure_obj_link_bit(&mut self, oi: usize) -> u8 {
+        if let Some(&b) = self.obj_link_bit.get(&oi) {
+            return b;
+        }
+        let b = self.next_link_bit.min(31);
+        if self.next_link_bit < 31 {
+            self.next_link_bit += 1;
+        } else {
+            self.warnings.push("light linking: >31 distinct linked objects; sharing bit 31".into());
+        }
+        self.obj_link_bit.insert(oi, b);
+        if let Some(o) = self.scene.objects.get_mut(oi) {
+            o.light_link_bits = 1u32 << b;
+        }
+        b
+    }
+
+    fn ensure_obj_shadow_bit(&mut self, oi: usize) -> u8 {
+        if let Some(&b) = self.obj_shadow_bit.get(&oi) {
+            return b;
+        }
+        let b = self.next_shadow_bit.min(31);
+        if self.next_shadow_bit < 31 {
+            self.next_shadow_bit += 1;
+        } else {
+            self.warnings.push("shadow linking: >31 distinct linked objects; sharing bit 31".into());
+        }
+        self.obj_shadow_bit.insert(oi, b);
+        if let Some(o) = self.scene.objects.get_mut(oi) {
+            o.shadow_link_bits = 1u32 << b;
+        }
+        b
     }
 
     fn focus_camera_on(&mut self, name: &str, offset_m: f32) -> Result<(), String> {
@@ -1625,12 +2081,10 @@ impl Session {
             };
             let bytes = std::fs::read(&full)
                 .map_err(|e| format!("read texture '{}': {e}", full.display()))?;
-            let (w, h, rgba) = decode_image_rgba(&bytes)
+            let tex = decode_image_texture(&key, &bytes, is_srgb)
                 .map_err(|e| format!("decode texture '{}': {e}", full.display()))?;
             let tid = self.scene.textures.len() as u32;
-            self.scene
-                .textures
-                .push(Texture2D::from_rgba8(key, w, h, rgba, is_srgb));
+            self.scene.textures.push(tex);
             Ok(tid)
         }
         #[cfg(target_arch = "wasm32")]
@@ -1651,6 +2105,9 @@ impl Session {
         tex_amplitude_m: f32,
         mapping: TextureMapping,
         uv_transform: UvTransform,
+        midlevel: f32,
+        smooth_subdiv: bool,
+        vector_space: bool,
     ) {
         let tex_clone = tex_id.and_then(|id| self.scene.textures.get(id as usize).cloned());
         for &oi in ids {
@@ -1668,6 +2125,9 @@ impl Session {
                 tex_amplitude_m,
                 mapping,
                 uv_transform,
+                midlevel,
+                smooth_subdiv,
+                vector_space,
             };
             new_mesh.displace_crack_free(&spec);
             let new_idx = self.scene.add_displaced_mesh_from(old_mesh_idx, new_mesh);

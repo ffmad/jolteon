@@ -17,14 +17,18 @@ pub mod encode;
 pub mod env;
 pub mod fast_eevee;
 pub mod fixtures;
+pub mod hair_bsdf;
 pub mod jpeg;
 pub mod loaders;
+pub mod mnee;
+pub mod oidn;
 pub mod oracle;
 pub mod path_cycles;
 pub mod photometry;
 pub mod postfx;
 pub mod realtime;
 pub mod sampler;
+pub mod smoke_sim;
 
 use jolteon_bvh::SceneBvh;
 use jolteon_ir::{RenderConfig, RenderEngineKind, Scene};
@@ -92,7 +96,14 @@ pub fn render_scene_with_cache(
     };
 
     if cfg.engine == RenderEngineKind::Path {
-        postfx::denoise_atrous(&mut buffers, cfg.denoise);
+        if cfg.denoise == jolteon_ir::DenoiseMode::Oidn {
+            if let Err(e) = oidn::denoise_buffers(&mut buffers) {
+                eprintln!("WARN [oidn]: {e}; falling back to Atrous5x5");
+                postfx::denoise_atrous(&mut buffers, jolteon_ir::DenoiseMode::Atrous5x5);
+            }
+        } else {
+            postfx::denoise_atrous(&mut buffers, cfg.denoise);
+        }
     }
     if (cfg.bloom_strength > 1e-4 || cfg.lens_dispersion > 1e-4)
         && cfg.engine != RenderEngineKind::Realtime

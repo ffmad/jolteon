@@ -490,3 +490,82 @@ fn focus_sets_and_clears_the_question_focus() {
     ok(&mut sess, r#"render(engine="pt", spp=8, adaptive=0)"#);
     assert_eq!(sess.config.adaptive_threshold, 0.0);
 }
+
+#[test]
+fn skin_sss_dsl_preset_and_params_parse() {
+    let mut sess = Session::new();
+    let res = sess.eval(
+        r#"sphere(0.5) | mat("skin", sss=0.85, sss_radius_mm=(4.8, 1.7, 0.7), sss_aniso=0.75)
+render(engine="fast", res=(64,64), strict=false)"#,
+        false,
+    );
+    assert!(res.ok, "skin sss parse failed: {}", res.summary);
+    let mat = sess
+        .scene
+        .materials
+        .iter()
+        .find(|m| m.name == "skin")
+        .expect("skin material created");
+    assert!((mat.pbr.sss_weight - 0.85).abs() < 1e-5);
+    assert!((mat.pbr.sss_radius[0] - 0.0048).abs() < 1e-6);
+    assert!((mat.pbr.sss_radius[1] - 0.0017).abs() < 1e-6);
+    assert!((mat.pbr.sss_radius[2] - 0.0007).abs() < 1e-6);
+    assert!((mat.pbr.sss_anisotropy - 0.75).abs() < 1e-5);
+    assert_ne!(mat.pbr.flags & jolteon_ir::LOBE_SSS, 0);
+}
+
+#[test]
+fn voxel_volume_fire_and_smoke_dsl_roundtrip() {
+    let mut sess = Session::new();
+    let res = sess.eval(
+        r#"plane(4.0)
+fire_sim(pos=(0,0,0), size=(0.8,0.8,1.2), res=16, steps=6, density_scale=3.0, emission=0.8)
+render(engine="pt", res=(32,32), spp=4, denoise="off", strict=false)"#,
+        false,
+    );
+    assert!(res.ok, "fire_sim DSL failed: {}", res.summary);
+    let vol = sess.scene.voxel_volume.as_ref().expect("voxel_volume created");
+    assert!(vol.is_active());
+    assert!(!vol.temperature.is_empty());
+    assert!(!vol.flame.is_empty());
+}
+
+#[test]
+fn hair_groom_and_human_eye_caustics_dsl_roundtrip() {
+    let mut sess = Session::new();
+    let res = sess.eval(
+        r#"hair_groom(strands=120, segs=4, clumps=8, length=0.14) | mat("hair_auburn", tilt=3.0)
+human_eye(radius=0.05, iris_color=(0.18, 0.40, 0.48), caustics=true, pos=(0.18, 0.0, 0.0))
+sphere(0.08) | place(x=-0.18) | mat("caustic_glass", caustics=true)
+sun_light("sun", az=45, el=35, power=4.0)
+camera(pos=(0, -1.2, 0.05), target=(0, 0, 0))
+render(engine="pt", res=(48,48), spp=4, denoise="off", strict=false)"#,
+        false,
+    );
+    assert!(res.ok, "hair + human_eye DSL failed: {}", res.summary);
+    assert!(sess.scene.materials.iter().any(|m| (m.pbr.flags & jolteon_ir::LOBE_HAIR) != 0));
+    assert!(sess.scene.materials.iter().any(|m| (m.pbr.flags & jolteon_ir::LOBE_CAUSTIC_CASTER) != 0));
+}
+
+#[test]
+fn dsl_light_linking_groups_and_displacement_roundtrip() {
+    let mut sess = Session::new();
+    let res = sess.eval(
+        r#"left = sphere(0.3) | place(x=-0.55) | mat("left_mat", base=(0.85,0.85,0.85), spec=0) | displace("cast_stipple", mm=0.5, grain_mm=8.0, edge_mm=40.0, smooth=true, midlevel=0.5)
+right = sphere(0.3) | place(x=0.55) | mat("right_mat", base=(0.85,0.85,0.85), spec=0)
+blocker = box(0.8, 0.8, 0.04) | place(x=0.55, z=0.65) | hero(false) | mat("blk", base=(0.05,0.05,0.05))
+env("studio_soft", ev=-20)
+point_light("k_red", pos=(-0.55, -1.2, 0.8), color=(1,0,0), power=160, radius=0.04, group="key") | link(left)
+point_light("r_blue", pos=(0.55, 0.0, 1.4), color=(0,0,1), power=180, radius=0.04, group="rim") | link(right) | shadow_exclude(blocker)
+camera(pos=(0, -2.5, 0.2), target=(0, 0, 0), fov=34)
+render(engine="pt", res=(48,36), spp=16, denoise="off", dark_field=true, light_groups=true, strict=false)"#,
+        false,
+    );
+    assert!(res.rendered, "DSL light-linking + light-groups did not render: {}", res.summary);
+    assert!(sess.scene.has_light_linking());
+    let lg_pngs = sess.export_light_group_pngs();
+    assert_eq!(lg_pngs.len(), 3, "expected env + key + rim light groups");
+    let exr = sess.export_exr();
+    let exr_s = String::from_utf8_lossy(&exr);
+    assert!(exr_s.contains("LightGroup_key.R") && exr_s.contains("LightGroup_rim.B") && exr_s.contains("CryptoMaterial00.R"));
+}

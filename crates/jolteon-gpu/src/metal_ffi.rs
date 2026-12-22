@@ -696,11 +696,62 @@ impl MetalDevice {
     }
 
     pub fn new_compute_pipeline(&self, lib: &MetalLibrary, fn_name: &str) -> Result<MetalComputePipeline, String> {
+        self.new_compute_pipeline_with_bool_constants(lib, fn_name, &[])
+    }
+
+    /// Compile (or fetch from `MTLBinaryArchive`) a compute pipeline specialized with
+    /// Metal `[[function_constant(index)]]` booleans so Apple's compiler eliminates
+    /// unused shader branches and reduces live register pressure per scene.
+    pub fn new_compute_pipeline_with_bool_constants(
+        &self,
+        lib: &MetalLibrary,
+        fn_name: &str,
+        constants: &[(usize, bool)],
+    ) -> Result<MetalComputePipeline, String> {
         let _pool = AutoreleasePool::new();
         // SAFETY: Valid Metal device, library, and Obj-C selectors.
         unsafe {
             let name_ns = nsstring(fn_name);
-            let func = msg1_id(lib.raw, sel("newFunctionWithName:"), name_ns);
+            let func = if constants.is_empty() {
+                msg1_id(lib.raw, sel("newFunctionWithName:"), name_ns)
+            } else {
+                let fcv_cls = objc_getClass(c"MTLFunctionConstantValues".as_ptr());
+                if fcv_cls.is_null() {
+                    return Err("Metal: MTLFunctionConstantValues class unavailable".into());
+                }
+                let fcv = msg0_id(msg0_id(fcv_cls, sel("alloc")), sel("init"));
+                let set_val: extern "C" fn(Id, Sel, *const c_void, usize, usize) =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                const MTL_DATA_TYPE_BOOL: usize = 53;
+                for &(idx, val) in constants {
+                    let b: u8 = u8::from(val);
+                    set_val(
+                        fcv,
+                        sel("setConstantValue:type:atIndex:"),
+                        (&b as *const u8) as *const c_void,
+                        MTL_DATA_TYPE_BOOL,
+                        idx,
+                    );
+                }
+                let new_fn_const: extern "C" fn(Id, Sel, Id, Id, *mut Id) -> Id =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                let mut ferr: Id = ptr::null_mut();
+                let f = new_fn_const(
+                    lib.raw,
+                    sel("newFunctionWithName:constantValues:error:"),
+                    name_ns,
+                    fcv,
+                    &mut ferr,
+                );
+                msg0_void(fcv, sel("release"));
+                if f.is_null() {
+                    return Err(format!(
+                        "Metal: specialized function '{fn_name}' failed: {}",
+                        nserror_to_string(ferr)
+                    ));
+                }
+                f
+            };
             if func.is_null() {
                 return Err(format!("Metal: shader function '{fn_name}' not found"));
             }

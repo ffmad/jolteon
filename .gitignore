@@ -1,5 +1,6 @@
 /target
 /.jolteon_cache
+/runtime
 /out
 /bench/cc0_assets
 /bench/golden_refs

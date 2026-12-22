@@ -3,6 +3,9 @@ use crate::{
 };
 use std::collections::HashMap;
 
+/// Maximum number of per-pixel linear RGB Light Group AOV layers (`0` = env/emissive, `1..=7` = named light groups).
+pub const MAX_LIGHT_GROUPS: usize = 8;
+
 /// Configuration for crack-free adaptive mesh tessellation and physical micro-displacement.
 #[derive(Clone, Copy, Debug)]
 pub struct DisplaceSpec<'a> {
@@ -14,6 +17,14 @@ pub struct DisplaceSpec<'a> {
     pub tex_amplitude_m: f32,
     pub mapping: TextureMapping,
     pub uv_transform: UvTransform,
+    /// Height value corresponding to zero displacement (`0.5` for unsigned 8/16-bit PNGs, `0.0` for signed EXR/float maps).
+    pub midlevel: f32,
+    /// When `true`, subdivide smooth organic edges (`n_a·n_b >= 0.82`) using Phong tangent-plane interpolation
+    /// so curved silhouettes round smoothly while sharp CAD creases stay crisp.
+    pub smooth_subdiv: bool,
+    /// When `true`, interpret RGB texture channels as tangent-space `[dT, dB, dN]` vector displacement
+    /// (allowing overhanging folds, pores, scales, and stitched ridges).
+    pub vector_space: bool,
 }
 
 /// Indexed triangle mesh in local space (Z-up meters).
@@ -311,10 +322,15 @@ impl Mesh {
         }
         self.ensure_normals();
         self.ensure_uvs();
+        if spec.vector_space && spec.height_tex.is_some() {
+            self.ensure_tangents();
+        }
         let had_tangents =
             self.tangents.len() == self.positions.len() && !self.tangents.is_empty();
         let had_colors =
             self.colors.len() == self.positions.len() && !self.colors.is_empty();
+        let had_prov =
+            self.tri_provenance.len() == self.indices.len() && !self.tri_provenance.is_empty();
 
         let quant_pos = |p: Vec3| -> [i64; 3] {
             [
@@ -332,22 +348,36 @@ impl Mesh {
                 if self.indices.len() >= max_tris {
                     break;
                 }
-                let mut canon_by_key: HashMap<[i64; 3], Vec3> =
+                let mut canon_by_key: HashMap<[i64; 3], (Vec3, Vec3)> =
                     HashMap::with_capacity(self.positions.len());
-                let mut v_canon: Vec<Vec3> = Vec::with_capacity(self.positions.len());
-                for &p in &self.positions {
+                let mut v_keys: Vec<[i64; 3]> = Vec::with_capacity(self.positions.len());
+                for (vi, &p) in self.positions.iter().enumerate() {
                     let k = quant_pos(p);
-                    let cp = *canon_by_key.entry(k).or_insert(p);
+                    v_keys.push(k);
+                    let entry = canon_by_key.entry(k).or_insert((p, Vec3::ZERO));
+                    entry.1 += self.normals[vi];
+                }
+                let mut v_canon: Vec<Vec3> = Vec::with_capacity(self.positions.len());
+                let mut v_weld_n: Vec<Vec3> = Vec::with_capacity(self.positions.len());
+                for (vi, &k) in v_keys.iter().enumerate() {
+                    let (cp, nsum) = canon_by_key[&k];
                     v_canon.push(cp);
+                    v_weld_n.push(nsum.try_normalize().unwrap_or(self.normals[vi]));
                 }
 
                 let mut attr_edge_mid: HashMap<(u32, u32), u32> = HashMap::new();
                 let mut next_tris: Vec<[u32; 3]> = Vec::with_capacity(self.indices.len() * 2);
                 let mut next_mats: Vec<u32> = Vec::with_capacity(self.tri_materials.len() * 2);
+                let mut next_prov: Vec<u32> = if had_prov {
+                    Vec::with_capacity(self.tri_provenance.len() * 2)
+                } else {
+                    Vec::new()
+                };
                 let mut any_split = false;
 
                 for (ti, &[i0, i1, i2]) in self.indices.iter().enumerate() {
                     let mat_id = self.tri_materials.get(ti).copied().unwrap_or(0);
+                    let prov_id = if had_prov { self.tri_provenance[ti] } else { u32::MAX };
                     let budget_ok = next_tris.len() + 4 <= max_tris + 4;
 
                     let mut split_edge = |a: u32, b: u32| -> Option<u32> {
@@ -363,14 +393,35 @@ impl Mesh {
                         if let Some(&mid) = attr_edge_mid.get(&key) {
                             return Some(mid);
                         }
-                        let mid_pos = (pa + pb) * 0.5;
-                        let mid_n = (self.normals[a as usize] + self.normals[b as usize])
+                        let mid_lin = (pa + pb) * 0.5;
+                        let na_split = self.normals[a as usize];
+                        let nb_split = self.normals[b as usize];
+                        let na_w = v_weld_n[a as usize];
+                        let nb_w = v_weld_n[b as usize];
+                        // Phong tangent-plane curved midpoint (Boubekeur & Alexa 2008):
+                        // Only curves across smooth organic edges whose welded normals agree with
+                        // split normals (preserving razor-sharp CAD creases and avoiding seam cracks).
+                        let mid_pos = if spec.smooth_subdiv
+                            && na_w.dot(nb_w) >= 0.82
+                            && na_w.dot(na_split) >= 0.90
+                            && nb_w.dot(nb_split) >= 0.90
+                        {
+                            let proj_a = mid_lin - na_w * (mid_lin - pa).dot(na_w);
+                            let proj_b = mid_lin - nb_w * (mid_lin - pb).dot(nb_w);
+                            let mid_phong = (proj_a + proj_b) * 0.5;
+                            mid_lin.lerp(mid_phong, 0.75)
+                        } else {
+                            mid_lin
+                        };
+                        let mid_n = (na_split + nb_split)
                             .try_normalize()
-                            .unwrap_or(self.normals[a as usize]);
+                            .unwrap_or(na_split);
+                        let mid_wn = (na_w + nb_w).try_normalize().unwrap_or(mid_n);
                         let mid_uv = (self.uvs[a as usize] + self.uvs[b as usize]) * 0.5;
                         let new_idx = self.positions.len() as u32;
                         self.positions.push(mid_pos);
                         v_canon.push(mid_pos);
+                        v_weld_n.push(mid_wn);
                         self.normals.push(mid_n);
                         self.uvs.push(mid_uv);
                         if had_tangents {
@@ -406,6 +457,9 @@ impl Mesh {
                     let mut push_tri = |t: [u32; 3]| {
                         next_tris.push(t);
                         next_mats.push(mat_id);
+                        if had_prov {
+                            next_prov.push(prov_id);
+                        }
                     };
 
                     match (m01, m12, m20) {
@@ -468,6 +522,9 @@ impl Mesh {
                 }
                 self.indices = next_tris;
                 self.tri_materials = next_mats;
+                if had_prov {
+                    self.tri_provenance = next_prov;
+                }
                 if !any_split {
                     break;
                 }
@@ -485,7 +542,8 @@ impl Mesh {
         struct PosGroup {
             pos_local: Vec3,
             n_sum_local: Vec3,
-            uv_sum: Vec2,
+            tex_disp_sum_world: Vec3,
+            tex_h_sum: f32,
             count: u32,
         }
 
@@ -493,7 +551,7 @@ impl Mesh {
         let mut key_to_gid: HashMap<[i64; 3], usize> = HashMap::with_capacity(self.positions.len());
         let mut vert_gid: Vec<usize> = Vec::with_capacity(self.positions.len());
 
-        for (vi, &p) in self.positions.iter().enumerate() {
+        for &p in &self.positions {
             let k = quant_pos(p);
             let gid = *key_to_gid.entry(k).or_insert_with(|| {
                 let id = groups.len();
@@ -503,7 +561,6 @@ impl Mesh {
                 });
                 id
             });
-            groups[gid].uv_sum = groups[gid].uv_sum + self.uvs[vi];
             groups[gid].count += 1;
             vert_gid.push(gid);
         }
@@ -519,6 +576,47 @@ impl Mesh {
         }
 
         let inv_world = spec.world_from_local.inverse();
+
+        // UV-seam-safe per-vertex texture evaluation: sample each vertex at its OWN UV (never
+        // averaging across UV seams where u=0.0 and u=1.0 would midpoint-teleport to u=0.5!),
+        // then average the resulting scalar height / world displacement vector across welded group `gid`.
+        if let Some(tex) = spec.height_tex {
+            if spec.tex_amplitude_m.abs() > 1e-8 {
+                let mid = spec.midlevel;
+                let scale_factor = if (mid - 0.5).abs() < 1e-4 { 2.0 } else { 1.0 };
+                if matches!(spec.mapping, TextureMapping::Uv) {
+                    for vi in 0..self.positions.len() {
+                        let gid = vert_gid[vi];
+                        let uv = self.uvs[vi];
+                        let uv_x = spec.uv_transform.apply([uv.x, uv.y]);
+                        let s = tex.sample_bilinear(uv_x[0], uv_x[1]);
+                        if spec.vector_space && had_tangents {
+                            let dx = (s.x - mid) * scale_factor * spec.tex_amplitude_m;
+                            let dy = (s.y - mid) * scale_factor * spec.tex_amplitude_m;
+                            let dz = (s.z - mid) * scale_factor * spec.tex_amplitude_m;
+                            let n_w = Mat4::transform_normal_with_inv(inv_world, self.normals[vi])
+                                .try_normalize()
+                                .unwrap_or(Vec3::Z);
+                            let tv = self.tangents[vi];
+                            let t_raw = spec
+                                .world_from_local
+                                .transform_vector(Vec3::new(tv[0], tv[1], tv[2]));
+                            let t_w = (t_raw - n_w * n_w.dot(t_raw))
+                                .try_normalize()
+                                .unwrap_or_else(|| {
+                                    let up = if n_w.z.abs() < 0.99 { Vec3::Z } else { Vec3::X };
+                                    up.cross(n_w).normalize()
+                                });
+                            let b_w = n_w.cross(t_w) * tv[3];
+                            groups[gid].tex_disp_sum_world += t_w * dx + b_w * dy + n_w * dz;
+                        } else {
+                            groups[gid].tex_h_sum += (s.x - mid) * scale_factor * spec.tex_amplitude_m;
+                        }
+                    }
+                }
+            }
+        }
+
         let mut group_delta_local: Vec<Vec3> = Vec::with_capacity(groups.len());
 
         for g in &groups {
@@ -528,20 +626,25 @@ impl Mesh {
                 .try_normalize()
                 .unwrap_or(n_loc);
 
-            let mut h_m = 0.0f32;
+            let mut disp_world = Vec3::ZERO;
             if has_proc {
                 let (hp, _) = spec.detail.eval_grain_height_and_grad(p_world);
-                h_m += hp;
+                disp_world += n_world * hp;
             }
             if let Some(tex) = spec.height_tex {
                 if spec.tex_amplitude_m.abs() > 1e-8 {
-                    let h_raw = match spec.mapping {
+                    let inv_c = 1.0 / g.count.max(1) as f32;
+                    match spec.mapping {
                         TextureMapping::Uv => {
-                            let avg_uv = g.uv_sum * (1.0 / g.count.max(1) as f32);
-                            let uv_x = spec.uv_transform.apply([avg_uv.x, avg_uv.y]);
-                            tex.sample_bilinear(uv_x[0], uv_x[1]).x
+                            if spec.vector_space && had_tangents {
+                                disp_world += g.tex_disp_sum_world * inv_c;
+                            } else {
+                                disp_world += n_world * (g.tex_h_sum * inv_c);
+                            }
                         }
                         TextureMapping::Triplanar { scale } => {
+                            let mid = spec.midlevel;
+                            let scale_factor = if (mid - 0.5).abs() < 1e-4 { 2.0 } else { 1.0 };
                             let sc = scale.max(1e-4);
                             let ax = n_world.x.abs();
                             let ay = n_world.y.abs();
@@ -552,16 +655,16 @@ impl Mesh {
                                 az * az * az * az,
                             );
                             let inv = 1.0 / (wx + wy + wz).max(1e-6);
-                            tex.sample_bilinear(p_world.y * sc, p_world.z * sc).x * (wx * inv)
+                            let h_raw = tex.sample_bilinear(p_world.y * sc, p_world.z * sc).x * (wx * inv)
                                 + tex.sample_bilinear(p_world.x * sc, p_world.z * sc).x * (wy * inv)
-                                + tex.sample_bilinear(p_world.x * sc, p_world.y * sc).x * (wz * inv)
+                                + tex.sample_bilinear(p_world.x * sc, p_world.y * sc).x * (wz * inv);
+                            disp_world += n_world * ((h_raw - mid) * scale_factor * spec.tex_amplitude_m);
                         }
-                    };
-                    h_m += (h_raw * 2.0 - 1.0) * spec.tex_amplitude_m;
+                    }
                 }
             }
 
-            let p_world_disp = p_world + n_world * h_m;
+            let p_world_disp = p_world + disp_world;
             let p_local_disp = inv_world.transform_point(p_world_disp);
             group_delta_local.push(p_local_disp - g.pos_local);
         }
@@ -633,6 +736,10 @@ pub struct SceneObject {
     pub is_collision_hull: bool,
     /// Optional LOD index parsed from `*_LOD1` / `*_LOD2` (default 0 = base mesh).
     pub lod_level: u8,
+    /// 32-bit light-linking membership mask (default `1` = default set; illuminated by light `L` iff `(L.light_link_mask & obj.light_link_bits) != 0`).
+    pub light_link_bits: u32,
+    /// 32-bit shadow-linking membership mask (default `1` = default set; casts shadow for light `L` iff `(L.shadow_link_mask & obj.shadow_link_bits) != 0`).
+    pub shadow_link_bits: u32,
 }
 
 impl SceneObject {
@@ -651,6 +758,8 @@ impl SceneObject {
             casts_shadow: true,
             is_collision_hull: false,
             lod_level: 0,
+            light_link_bits: 1,
+            shadow_link_bits: 1,
         }
     }
 
@@ -829,6 +938,12 @@ pub struct Light {
     pub falloff_smooth: f32,
     /// Studio softbox UV edge feathering (`0.0` = sharp uniform edge, `0.0..=0.98` = flux-conserving smoothstep baffle roll-off).
     pub feather: f32,
+    /// 32-bit light-linking mask (`u32::MAX` = illuminates all objects; otherwise only objects where `(light_link_mask & obj.light_link_bits) != 0`).
+    pub light_link_mask: u32,
+    /// 32-bit shadow-linking mask (`u32::MAX` = all shadow-casting objects occlude this light; otherwise only objects where `(shadow_link_mask & obj.shadow_link_bits) != 0`).
+    pub shadow_link_mask: u32,
+    /// Optional named Light Group for additive multi-layer OpenEXR relighting AOVs (`LightGroup_<name>`).
+    pub group: Option<String>,
 }
 
 impl Light {
@@ -848,6 +963,9 @@ impl Light {
             up,
             color,
             power,
+            light_link_mask: u32::MAX,
+            shadow_link_mask: u32::MAX,
+            group: None,
         }
     }
 
@@ -867,6 +985,9 @@ impl Light {
             up,
             color,
             power,
+            light_link_mask: u32::MAX,
+            shadow_link_mask: u32::MAX,
+            group: None,
         }
     }
 
@@ -884,6 +1005,9 @@ impl Light {
             up: Vec3::Z,
             color,
             power: irradiance,
+            light_link_mask: u32::MAX,
+            shadow_link_mask: u32::MAX,
+            group: None,
         }
     }
 
@@ -901,6 +1025,9 @@ impl Light {
             up: Vec3::Y,
             color,
             power,
+            light_link_mask: u32::MAX,
+            shadow_link_mask: u32::MAX,
+            group: None,
         }
     }
 
@@ -933,6 +1060,9 @@ impl Light {
             up,
             color,
             power,
+            light_link_mask: u32::MAX,
+            shadow_link_mask: u32::MAX,
+            group: None,
         }
     }
 
@@ -1351,6 +1481,8 @@ pub enum DenoiseMode {
     Off,
     Fast3x3,
     Atrous5x5,
+    /// Optional runtime-loaded Intel Open Image Denoise (AOV-guided: linear HDR color + albedo + normal).
+    Oidn,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1413,6 +1545,11 @@ pub struct RenderConfig {
     pub indirect_clamp: f32,
     /// Secondary-bounce glossy roughness clamping (Filter Glossy; `false` for unbiased verification).
     pub filter_glossy: bool,
+    /// World-space path guiding cell width in meters (`0.0` = disabled, `< 0.0` = auto from scene bounds).
+    pub guide_cell: f32,
+    /// When `true` (or when any `Light::group` is set), accumulate additive per-group linear RGB AOVs
+    /// (`RenderBuffers::light_groups`, `sum(groups) == beauty`) and emit `LightGroup_<name>` layers in OpenEXR.
+    pub output_light_groups: bool,
 }
 
 impl Default for RenderConfig {
@@ -1453,6 +1590,8 @@ impl Default for RenderConfig {
             allow_crop: false,
             indirect_clamp: 10.0,
             filter_glossy: true,
+            guide_cell: 0.0,
+            output_light_groups: false,
         }
     }
 }
@@ -1551,6 +1690,8 @@ pub struct Scene {
     pub cycles_sampling: Option<CyclesSampling>,
     pub env: EnvConfig,
     pub volume: WorldVolume,
+    /// Optional 3D heterogeneous voxel smoke/fire volume (Woodcock delta tracking + blackbody).
+    pub voxel_volume: Option<std::sync::Arc<crate::VoxelVolume>>,
     /// Non-fatal diagnostics (e.g. `.blend` unsupported nodes, loader warnings).
     pub warnings: Vec<String>,
     /// Fatal preflight issues when `--strict` is active (e.g. `.blend` unapplied modifiers/GeoNodes).
@@ -1577,6 +1718,7 @@ impl Default for Scene {
             cycles_sampling: None,
             env: EnvConfig::default(),
             volume: WorldVolume::default(),
+            voxel_volume: None,
             warnings: Vec::new(),
             preflight_errors: Vec::new(),
             focus: None,
@@ -1671,6 +1813,78 @@ impl Scene {
     pub fn find_object(&self, name: &str) -> Option<usize> {
         self.objects.iter().position(|o| o.name == name)
     }
+
+    /// True when any light restricts illumination or shadows to a subset of objects.
+    pub fn has_light_linking(&self) -> bool {
+        self.lights
+            .iter()
+            .any(|l| l.light_link_mask != u32::MAX || l.shadow_link_mask != u32::MAX)
+    }
+
+    /// True when light `light_idx` is permitted to illuminate object `obj_idx`.
+    #[inline]
+    pub fn light_illuminates_obj(&self, light_idx: usize, obj_idx: usize) -> bool {
+        let Some(l) = self.lights.get(light_idx) else { return true };
+        if l.light_link_mask == u32::MAX {
+            return true;
+        }
+        let bits = self.objects.get(obj_idx).map(|o| o.light_link_bits).unwrap_or(1);
+        (l.light_link_mask & bits) != 0
+    }
+
+    /// True when object `obj_idx` is permitted to cast shadows for light `light_idx`.
+    #[inline]
+    pub fn obj_shadows_light(&self, obj_idx: usize, light_idx: usize) -> bool {
+        let Some(l) = self.lights.get(light_idx) else { return true };
+        if l.shadow_link_mask == u32::MAX {
+            return true;
+        }
+        let bits = self.objects.get(obj_idx).map(|o| o.shadow_link_bits).unwrap_or(1);
+        (l.shadow_link_mask & bits) != 0
+    }
+
+    /// Resolve active light group AOV names (slot `0` = `"env"`, slots `1..MAX_LIGHT_GROUPS` = named groups)
+    /// and the per-light group index table (`light_idx -> group_idx`).
+    /// Returns empty vectors when neither `force_enable` nor any `Light::group` is active.
+    pub fn resolve_light_groups(&self, force_enable: bool) -> (Vec<String>, Vec<u8>) {
+        let any_explicit = self.lights.iter().any(|l| l.group.is_some());
+        if !force_enable && !any_explicit {
+            return (Vec::new(), Vec::new());
+        }
+        let sanitize = |raw: &str| -> String {
+            let s: String = raw
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                .collect();
+            if s.is_empty() { "light".to_string() } else { s }
+        };
+        let mut names = vec!["env".to_string()];
+        let mut map = Vec::with_capacity(self.lights.len());
+        for (li, l) in self.lights.iter().enumerate() {
+            let raw_name = if let Some(ref g) = l.group {
+                g.clone()
+            } else if any_explicit {
+                "default".to_string()
+            } else if !l.name.is_empty() {
+                l.name.clone()
+            } else {
+                format!("light_{li}")
+            };
+            let gname = sanitize(&raw_name);
+            let idx = if let Some(pos) = names.iter().position(|n| n == &gname) {
+                pos
+            } else if names.len() < MAX_LIGHT_GROUPS {
+                let pos = names.len();
+                names.push(gname);
+                pos
+            } else {
+                // Overflow folds into the last slot so additive conservation (`sum == beauty`) stays exact
+                MAX_LIGHT_GROUPS - 1
+            };
+            map.push(idx as u8);
+        }
+        (names, map)
+    }
 }
 
 #[cfg(test)]
@@ -1731,5 +1945,142 @@ mod volume_tests {
             }
             assert!((sum - 1.0).abs() < 1e-3, "HG integral for g={g} was {sum}");
         }
+    }
+
+    #[test]
+    fn displacement_uv_seam_safe_and_phong_smooth_vs_vector() {
+        // 1. UV-seam-safe height sampling: two split vertices at identical 3D position (0,0,0) with
+        // u=0.0 and u=1.0 over a texture whose edges are 1.0 and center (u=0.5) is 0.0.
+        // Naive UV averaging would sample u=0.5 -> height=0.0 (-amp); seam-safe sampling must give +amp!
+        let mut rgba32f = Vec::with_capacity(64 * 4 * 4);
+        for _y in 0..4 {
+            for x in 0..64 {
+                let u = (x as f32 + 0.5) / 64.0;
+                let h = if (u - 0.5).abs() < 0.25 { 0.0 } else { 1.0 };
+                rgba32f.extend_from_slice(&[h, h, h, 1.0]);
+            }
+        }
+        let tex = Texture2D::from_rgba32f("seam_test", 64, 4, rgba32f);
+        let mut m = Mesh {
+            name: "seam_quad".into(),
+            positions: vec![
+                Vec3::new(0.0, 0.0, 0.0), // v0: u=0.0 (seam A)
+                Vec3::new(1.0, 0.0, 0.0), // v1: u=0.1
+                Vec3::new(0.0, 1.0, 0.0), // v2: u=0.0
+                Vec3::new(0.0, 0.0, 0.0), // v3: u=1.0 (seam B, same 3D pos as v0)
+                Vec3::new(-1.0, 0.0, 0.0), // v4: u=0.9
+                Vec3::new(0.0, 1.0, 0.0), // v5: u=1.0 (same 3D pos as v2)
+            ],
+            normals: vec![Vec3::Z; 6],
+            uvs: vec![
+                Vec2::new(0.0, 0.5),
+                Vec2::new(0.1, 0.5),
+                Vec2::new(0.0, 0.5),
+                Vec2::new(1.0, 0.5),
+                Vec2::new(0.9, 0.5),
+                Vec2::new(1.0, 0.5),
+            ],
+            indices: vec![[0, 1, 2], [3, 5, 4]],
+            tri_materials: vec![0, 0],
+            tri_provenance: vec![11, 22],
+            ..Default::default()
+        };
+        let spec = DisplaceSpec {
+            max_edge_m: 2.0, // no splits, isolate UV seam sampling
+            max_tris: 100,
+            world_from_local: Mat4::IDENTITY,
+            detail: SurfaceDetail::default(),
+            height_tex: Some(&tex),
+            tex_amplitude_m: 0.05,
+            mapping: TextureMapping::Uv,
+            uv_transform: UvTransform::default(),
+            midlevel: 0.5,
+            smooth_subdiv: false,
+            vector_space: false,
+        };
+        m.displace_crack_free(&spec);
+        assert!(
+            (m.positions[0].z - 0.05).abs() < 1e-4 && (m.positions[3].z - 0.05).abs() < 1e-4,
+            "UV seam vertices must displace to +0.05 without mid-texture teleportation: v0={:?} v3={:?}",
+            m.positions[0], m.positions[3]
+        );
+        assert_eq!(m.positions[0], m.positions[3], "UV seam must stay 100% watertight");
+
+        // 2. Smooth Phong subdivision curves a coarse 30deg spherical patch outward toward r=1.0
+        let a = 30.0f32.to_radians();
+        let mut oct = Mesh {
+            name: "arc".into(),
+            positions: vec![
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(a.sin(), 0.0, a.cos()),
+                Vec3::new(0.0, a.sin(), a.cos()),
+            ],
+            normals: vec![
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(a.sin(), 0.0, a.cos()),
+                Vec3::new(0.0, a.sin(), a.cos()),
+            ],
+            uvs: vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)],
+            indices: vec![[0, 1, 2]],
+            tri_materials: vec![0],
+            tri_provenance: vec![7],
+            ..Default::default()
+        };
+        let mut oct_lin = oct.clone();
+        let spec_smooth = DisplaceSpec {
+            max_edge_m: 0.3,
+            max_tris: 256,
+            world_from_local: Mat4::IDENTITY,
+            detail: SurfaceDetail::default(),
+            height_tex: None,
+            tex_amplitude_m: 0.0,
+            mapping: TextureMapping::Uv,
+            uv_transform: UvTransform::default(),
+            midlevel: 0.5,
+            smooth_subdiv: true,
+            vector_space: false,
+        };
+        let mut spec_lin = spec_smooth;
+        spec_lin.smooth_subdiv = false;
+        oct.displace_crack_free(&spec_smooth);
+        oct_lin.displace_crack_free(&spec_lin);
+        let mean_r = |ms: &Mesh| ms.positions.iter().map(|p| p.len()).sum::<f32>() / ms.positions.len() as f32;
+        assert!(
+            mean_r(&oct) > mean_r(&oct_lin) + 0.005,
+            "Phong smooth subdiv must round curved arc closer to r=1: smooth={} lin={}",
+            mean_r(&oct), mean_r(&oct_lin)
+        );
+        assert_eq!(oct.tri_provenance.len(), oct.indices.len());
+        assert!(oct.tri_provenance.iter().all(|&p| p == 7));
+
+        // 3. Tangent-space Vector Displacement (RGB = [1.0, 0.5, 0.75] at midlevel=0.5 -> +dx along T, +0.5*dz along N)
+        let vdm_tex = Texture2D::from_rgba32f("vdm", 2, 2, vec![1.0, 0.5, 0.75, 1.0].repeat(4));
+        let mut vdm_mesh = Mesh {
+            name: "vdm_tri".into(),
+            positions: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)],
+            normals: vec![Vec3::Z; 3],
+            uvs: vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)],
+            indices: vec![[0, 1, 2]],
+            tri_materials: vec![0],
+            ..Default::default()
+        };
+        vdm_mesh.displace_crack_free(&DisplaceSpec {
+            max_edge_m: 5.0,
+            max_tris: 16,
+            world_from_local: Mat4::IDENTITY,
+            detail: SurfaceDetail::default(),
+            height_tex: Some(&vdm_tex),
+            tex_amplitude_m: 0.1,
+            mapping: TextureMapping::Uv,
+            uv_transform: UvTransform::default(),
+            midlevel: 0.5,
+            smooth_subdiv: false,
+            vector_space: true,
+        });
+        assert!(
+            (vdm_mesh.positions[0].x - 0.1).abs() < 1e-4 && (vdm_mesh.positions[0].z - 0.05).abs() < 1e-4,
+            "Vector displacement must shift along T (+0.1) and N (+0.05): {:?}",
+            vdm_mesh.positions[0]
+        );
     }
 }

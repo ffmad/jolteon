@@ -19,6 +19,11 @@ pub const LOBE_DOUBLE_SIDED: u32 = 1 << 12;
 pub const LOBE_GLOSSY_TINT: u32 = 1 << 13;
 pub const LOBE_ASHIKHMIN_VELVET: u32 = 1 << 14;
 pub const LOBE_MIXED_GLOSSY: u32 = 1 << 15;
+/// Chiang et al. (2016) / Marschner physically based hair fiber BSDF (R + TT + TRT + TRRT).
+pub const LOBE_HAIR: u32 = 1 << 16;
+/// Smooth refractive dielectric eligible for Manifold Next Event Estimation (MNEE) specular caustics
+/// (e.g., human eye cornea -> iris caustics, crystal glass spheres/lenses, water surfaces).
+pub const LOBE_CAUSTIC_CASTER: u32 = 1 << 17;
 
 /// Exact 160-byte (10 × vec4) `#[repr(C)]` OpenPBR v1.1.2 GPU/CPU-shared material parameters.
 /// Matches ASWF OpenPBR Surface v1.1.2, Blender 4.x/5.x Principled BSDF v2, and glTF 2.0 KHR.
@@ -139,9 +144,130 @@ pub const PATH_SPECTRAL_BANDS: [(f32, Vec3); 12] = [
     (0.06977394, Vec3::new(0.03059676, -0.02784056, 0.20584907)),
 ];
 
+/// Chiang, Kutz & Burley (SIGGRAPH 2016) Eq. (5) random-walk single-scattering albedo inversion
+/// combined with Van de Hulst similarity scaling for Henyey-Greenstein anisotropy `g`.
+///
+/// Maps observed diffuse subsurface reflectance `albedo` (`[0, 1]` per channel) and reduced
+/// transport mean free path `radius` (metres per channel, matching OpenPBR v1.1.2) to exact
+/// volume coefficients `(sigma_t, sigma_s, alpha)` such that:
+/// - `albedo = 0` => `alpha = 0`
+/// - `albedo = 1` => `alpha = 1` (lossless white-furnace conservation for all `g`)
+/// - `sigma_t * (1 - g * alpha) == 1 / radius` (similarity-invariant transport mean free path).
+#[inline]
+pub fn sss_random_walk_coefficients(albedo: Vec3, radius: Vec3, anisotropy: f32) -> (Vec3, Vec3, Vec3) {
+    let g = anisotropy.clamp(-0.9, 0.9);
+    let inv_1mg = 1.0 / (1.0 - g);
+    let a_arr = albedo.to_array();
+    let r_arr = radius.to_array();
+    let mut sigma_t = [0.0f32; 3];
+    let mut sigma_s = [0.0f32; 3];
+    let mut alpha = [0.0f32; 3];
+    for c in 0..3 {
+        let a = a_arr[c].clamp(0.0, 1.0);
+        let alpha_iso = if a <= 1e-6 {
+            0.0
+        } else if a >= 0.99999 {
+            1.0
+        } else {
+            let s = (4.09712 + 4.20863 * a - (9.59217 + 41.6808 * a + 17.7126 * a * a).sqrt())
+                .clamp(0.0, 1.0);
+            (1.0 - s * s).clamp(0.0, 1.0)
+        };
+        let d = r_arr[c].max(1e-6);
+        let ss = alpha_iso * inv_1mg / d;
+        let sa = (1.0 - alpha_iso) / d;
+        let st = (ss + sa).max(1e-6);
+        sigma_t[c] = st;
+        sigma_s[c] = ss;
+        alpha[c] = (ss / st).clamp(0.0, 1.0);
+    }
+    (Vec3::from_array(sigma_t), Vec3::from_array(sigma_s), Vec3::from_array(alpha))
+}
+
+/// Chiang, Bitterli, Tappan & Burley (EGSR 2016) Eq. (6): convert desired direct hair reflectance
+/// `color` and azimuthal roughness `beta_n` into fiber absorption coefficient `sigma_a`.
+#[inline]
+pub fn hair_color_to_sigma_a(color: Vec3, beta_n: f32) -> Vec3 {
+    let bn = beta_n.clamp(0.05, 1.0);
+    let denom = 5.969
+        - 0.215 * bn
+        + 2.532 * bn * bn
+        - 10.73 * bn * bn * bn
+        + 5.574 * bn * bn * bn * bn
+        + 0.245 * bn * bn * bn * bn * bn;
+    let c = color.to_array();
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        let v = c[i].clamp(1e-5, 1.0);
+        if v >= 0.99999 {
+            out[i] = 0.0;
+        } else {
+            let x = v.ln() / denom;
+            out[i] = x * x;
+        }
+    }
+    Vec3::from_array(out)
+}
+
+/// Inverse of Chiang (2016) Eq. (6): map fiber absorption `sigma_a` back to approximate perceptual
+/// RGB albedo (for OIDN `albedo` AOV and fast/realtime viewport previews).
+#[inline]
+pub fn hair_sigma_a_to_preview_albedo(sigma_a: Vec3, beta_n: f32) -> Vec3 {
+    let bn = beta_n.clamp(0.05, 1.0);
+    let denom = 5.969
+        - 0.215 * bn
+        + 2.532 * bn * bn
+        - 10.73 * bn * bn * bn
+        + 5.574 * bn * bn * bn * bn
+        + 0.245 * bn * bn * bn * bn * bn;
+    let s = sigma_a.to_array();
+    Vec3::new(
+        (-s[0].max(0.0).sqrt() * denom).exp().clamp(0.0, 1.0),
+        (-s[1].max(0.0).sqrt() * denom).exp().clamp(0.0, 1.0),
+        (-s[2].max(0.0).sqrt() * denom).exp().clamp(0.0, 1.0),
+    )
+}
+
+/// Chiang et al. (2016) Eq. (11) melanin absorption model: maps perceptual `[0, 1]` `melanin`
+/// concentration and `melanin_redness` ratio (eumelanin vs pheomelanin) plus optional dye `tint`
+/// to physical keratin fiber absorption `sigma_a`.
+#[inline]
+pub fn hair_melanin_sigma_a(melanin: f32, melanin_redness: f32, tint: Vec3, beta_n: f32) -> Vec3 {
+    let m = melanin.clamp(0.0, 0.9995);
+    let r = melanin_redness.clamp(0.0, 1.0);
+    let conc = -(1.0 - m).max(1e-4).ln();
+    let eu = conc * (1.0 - r);
+    let pheo = conc * r;
+    let sigma_eu = Vec3::new(0.419, 0.697, 1.37);
+    let sigma_pheo = Vec3::new(0.187, 0.400, 1.05);
+    let mut sa = sigma_eu * eu + sigma_pheo * pheo;
+    if tint.min_elem() < 0.999 {
+        sa += hair_color_to_sigma_a(tint, beta_n);
+    }
+    sa
+}
+
 impl OpenPbrParams {
     pub fn recompute_flags(&mut self) {
-        let mut f = self.flags & (LOBE_THIN_WALLED | LOBE_UNLIT | LOBE_ALPHA_MASK | LOBE_ALPHA_BLEND | LOBE_DOUBLE_SIDED | LOBE_GLOSSY_TINT | LOBE_ASHIKHMIN_VELVET | LOBE_MIXED_GLOSSY);
+        let mut f = self.flags
+            & (LOBE_THIN_WALLED
+                | LOBE_UNLIT
+                | LOBE_ALPHA_MASK
+                | LOBE_ALPHA_BLEND
+                | LOBE_DOUBLE_SIDED
+                | LOBE_GLOSSY_TINT
+                | LOBE_ASHIKHMIN_VELVET
+                | LOBE_MIXED_GLOSSY
+                | LOBE_HAIR
+                | LOBE_CAUSTIC_CASTER);
+        if (f & LOBE_HAIR) != 0 {
+            f |= LOBE_DOUBLE_SIDED;
+            if self.emission_luminance > 1e-5 && Vec3::from_array(self.emission_color).max_elem() > 1e-5 {
+                f |= LOBE_EMISSION;
+            }
+            self.flags = f;
+            return;
+        }
         if self.base_metalness > 1e-4 { f |= LOBE_METAL; }
         if self.transmission_weight > 1e-4 || self.diffuse_transmission_weight > 1e-4 { f |= LOBE_TRANSMISSION; }
         if self.coat_weight > 1e-4 { f |= LOBE_COAT; }
@@ -935,9 +1061,79 @@ impl Material {
         }
     }
 
+    /// Construct a physically based Chiang (2016) / Marschner hair material from melanin concentration.
+    /// Encodes `sigma_a` in `sss_radius`, azimuthal roughness `beta_n` in `coat_roughness`,
+    /// longitudinal roughness `beta_m` in `specular_roughness`, fiber IOR in `specular_ior`,
+    /// cuticle tilt angle (radians) in `sss_anisotropy`, and random melanin variation in `coat_weight`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hair_melanin(
+        name: impl Into<String>,
+        melanin: f32,
+        melanin_redness: f32,
+        tint: Vec3,
+        beta_m: f32,
+        beta_n: f32,
+        tilt_deg: f32,
+        ior: f32,
+        random_variation: f32,
+    ) -> Self {
+        let bm = beta_m.clamp(0.05, 1.0);
+        let bn = beta_n.clamp(0.05, 1.0);
+        let sa = hair_melanin_sigma_a(melanin, melanin_redness, tint, bn);
+        let preview = hair_sigma_a_to_preview_albedo(sa, bn);
+        let mut p = OpenPbrParams::default();
+        p.base_color = preview.to_array();
+        p.specular_roughness = bm;
+        p.coat_roughness = bn;
+        p.specular_ior = ior.clamp(1.01, 2.5);
+        p.specular_weight = 1.0;
+        p.sss_radius = sa.to_array();
+        p.sss_weight = 0.0;
+        p.sss_anisotropy = tilt_deg.clamp(-12.0, 12.0).to_radians();
+        p.coat_weight = random_variation.clamp(0.0, 1.0);
+        p.flags = LOBE_HAIR | LOBE_DOUBLE_SIDED;
+        Self::from_pbr(name, p)
+    }
+
     pub fn preset(name: &str) -> Self {
         let mut p = OpenPbrParams::default();
         match name {
+            "hair" | "hair_brunette" => {
+                return Self::hair_melanin(name, 0.76, 0.28, Vec3::ONE, 0.28, 0.34, 2.5, 1.55, 0.18);
+            }
+            "hair_blonde" => {
+                return Self::hair_melanin(name, 0.24, 0.34, Vec3::ONE, 0.25, 0.30, 2.5, 1.55, 0.16);
+            }
+            "hair_auburn" | "hair_red" => {
+                return Self::hair_melanin(name, 0.60, 0.76, Vec3::ONE, 0.26, 0.32, 2.5, 1.55, 0.20);
+            }
+            "hair_black" => {
+                return Self::hair_melanin(name, 0.96, 0.10, Vec3::ONE, 0.24, 0.30, 2.5, 1.55, 0.10);
+            }
+            "hair_silver" | "hair_grey" => {
+                return Self::hair_melanin(name, 0.06, 0.08, Vec3::ONE, 0.28, 0.34, 2.5, 1.55, 0.12);
+            }
+            "hair_white" => {
+                return Self::hair_melanin(name, 0.0, 0.0, Vec3::ONE, 0.28, 0.32, 2.0, 1.55, 0.0);
+            }
+            "cornea" | "eye_cornea" => {
+                p.base_color = [0.995, 0.998, 1.0];
+                p.transmission_color = [0.995, 0.998, 1.0];
+                p.transmission_weight = 1.0;
+                p.specular_roughness = 0.008;
+                p.specular_ior = 1.376;
+                p.transmission_depth = 0.08;
+                p.flags = LOBE_CAUSTIC_CASTER;
+            }
+            "caustic_glass" | "crystal" => {
+                p.base_color = [0.98, 0.995, 1.0];
+                p.transmission_color = [0.96, 0.992, 0.988];
+                p.transmission_weight = 1.0;
+                p.specular_roughness = 0.01;
+                p.specular_ior = 1.52;
+                p.transmission_depth = 0.45;
+                p.flags = LOBE_CAUSTIC_CASTER;
+            }
             "brushed_steel" | "steel" => {
                 p.base_color = [0.68, 0.72, 0.78];
                 p.base_metalness = 0.95;
@@ -1005,6 +1201,25 @@ impl Material {
                 p.base_diffuse_roughness = 0.6;
                 p.specular_weight = 0.25;
                 p.specular_roughness = 0.7;
+            }
+            "skin" | "human_skin" => {
+                // Measured dermal/epidermal human skin preset (OpenPBR v1.1.2 / Chiang 2016):
+                // dual-lobe specular (broad matte-satin pore lobe + subtle sebum coat), vellus peach fuzz,
+                // and forward-scattering random-walk dermis MFP (R=4.8mm, G=1.7mm, B=0.7mm).
+                p.base_color = [0.76, 0.48, 0.36];
+                p.specular_ior = 1.40;
+                p.specular_weight = 0.55;
+                p.specular_roughness = 0.48;
+                p.coat_weight = 0.10;
+                p.coat_roughness = 0.26;
+                p.coat_ior = 1.45;
+                p.coat_darkening = 0.0;
+                p.fuzz_weight = 0.15;
+                p.fuzz_color = [0.95, 0.85, 0.78];
+                p.fuzz_roughness = 0.65;
+                p.sss_weight = 1.0;
+                p.sss_radius = [0.0048, 0.0017, 0.0007];
+                p.sss_anisotropy = 0.75;
             }
             _ => {}
         }

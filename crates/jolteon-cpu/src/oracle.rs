@@ -564,6 +564,18 @@ fn obj_collimated_eyebox(scene: &Scene, obj: &jolteon_ir::SceneObject) -> Option
     Some((axis, mat.detail.eyebox_cos))
 }
 
+fn obj_is_alpha_blend(scene: &Scene, obj: &jolteon_ir::SceneObject) -> bool {
+    let Some(mid) = obj.material_override.or_else(|| {
+        scene.meshes.get(obj.mesh_idx).and_then(|m| m.tri_materials.first().copied())
+    }) else {
+        return false;
+    };
+    let Some(mat) = scene.materials.get(mid as usize) else {
+        return false;
+    };
+    (mat.pbr.flags & jolteon_ir::LOBE_ALPHA_BLEND) != 0 && mat.pbr.opacity < 0.985
+}
+
 /// Closest-hit helper for camera/oracle probes that steps past `!obj.visible_camera` studio flags
 /// and optical Volume-Bragg collimated holograms (when viewed outside their eyebox cone or checking solid collision).
 fn intersect_probe_visible(
@@ -1496,6 +1508,10 @@ impl StreamingAuditAccum {
                 }
             }
 
+            let transparent_passthrough = obj_is_alpha_blend(scene, obj)
+                && (hit.is_some_and(|(_, hit_oi)| scene.objects[hit_oi].id == obj.id)
+                    || (any_proj && occluder.is_none()));
+
             if obj.is_hero {
                 any_hero = true;
                 total_hero_border += b_px;
@@ -1505,7 +1521,7 @@ impl StreamingAuditAccum {
                     hero_uv_min[1] = hero_uv_min[1].min(mm[1]);
                     hero_uv_max[0] = hero_uv_max[0].max(mm[2]);
                     hero_uv_max[1] = hero_uv_max[1].max(mm[3]);
-                } else if !collimated_off_axis {
+                } else if !collimated_off_axis && !transparent_passthrough {
                     let reason = occluder.as_deref().map(|o| format!("occluded behind '{o}'")).unwrap_or_else(|| "outside frustum".into());
                     let vol_frac = if b.is_valid() {
                         let e = b.extent();
@@ -1707,5 +1723,30 @@ mod tests {
         assert!(summary.contains("L12=70%"), "{summary}");
         assert!(summary.contains("(+7 more)"), "{summary}");
         assert!(summary.lines().count() <= 16, "summary too long:\n{summary}");
+    }
+
+    #[test]
+    fn alpha_blend_glass_object_is_recognized_for_strict_visibility_passthrough() {
+        use crate::fixtures::make_sphere;
+        use jolteon_ir::{Material, SceneObject};
+        let mut scene = Scene::default();
+        let mesh = scene.add_mesh(make_sphere("crystal", 0.25, 16, 8));
+        let mut glass_mat = Material::default();
+        glass_mat.pbr.flags |= jolteon_ir::LOBE_ALPHA_BLEND;
+        glass_mat.pbr.opacity = 0.08;
+        let mat_id = scene.add_material(glass_mat);
+        let mut obj = SceneObject::new(1, "glass_crystal", mesh);
+        obj.material_override = Some(mat_id);
+        let obj_idx = scene.objects.len();
+        scene.add_object(obj);
+        assert!(obj_is_alpha_blend(&scene, &scene.objects[obj_idx]));
+
+        let opaque_mat = Material::default();
+        let opaque_id = scene.add_material(opaque_mat);
+        let mut solid = SceneObject::new(2, "chassis", mesh);
+        solid.material_override = Some(opaque_id);
+        let solid_idx = scene.objects.len();
+        scene.add_object(solid);
+        assert!(!obj_is_alpha_blend(&scene, &scene.objects[solid_idx]));
     }
 }

@@ -7,7 +7,8 @@ use jolteon_cpu::env::BakedEnv;
 use jolteon_cpu::sampler::parallel_for_chunks;
 use jolteon_ir::{
     Camera, CameraProjection, DecalPreset, GrainKind, LightKind, Mat4, RenderConfig, Scene,
-    TextureMapping, Vec2, Vec3, WearSubstrate, LOBE_ALPHA_MASK, LOBE_TRANSMISSION, PI,
+    TextureMapping, Vec2, Vec3, WearSubstrate, LOBE_ALPHA_BLEND, LOBE_ALPHA_MASK,
+    LOBE_CAUSTIC_CASTER, LOBE_HAIR, LOBE_TRANSMISSION, PI,
 };
 
 /// TLAS hardware visibility masks (shared by Metal 3 and Vulkan 1.2).
@@ -102,11 +103,11 @@ pub struct InstancedScenePlan {
     pub has_alpha_mask: bool,
 }
 
-/// 320-byte per-material GPU payload (matches `GpuMaterial` in `shaders.metal`).
+/// 336-byte per-material GPU payload (matches `GpuMaterial` in `shaders.metal`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GpuMaterial {
-    pub specular_color: [f32; 4],
+    pub specular_color: [f32; 4],     // rgb, sss_anisotropy (-0.9..0.9)
     pub shader_range: [u32; 4], // first instruction, count, transmission depth bits, fuzz_roughness bits
     pub base_color_metal: [f32; 4],   // rgb, metalness
     pub spec_rough_ior_w: [f32; 4],   // roughness, ior, spec_weight, coat_weight
@@ -125,9 +126,10 @@ pub struct GpuMaterial {
     pub det5: [f32; 4],               // dust_color.rgb, scratches
     pub det6: [f32; 4],               // scratch_depth, specular_anisotropy, specular_rotation, coat_darkening
     pub det7: [f32; 4],               // collimated_axis.xyz, eyebox_cos
-    pub det8: [f32; 4],               // laser_speckle, speckle_scale, triplanar_scale, 0
+    pub det8: [f32; 4],               // laser_speckle, speckle_scale, triplanar_scale, diff_trans_w
+    pub sss_params: [f32; 4],         // sss_radius.xyz (metres), sss_weight (0..1)
 }
-const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 320);
+const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 336);
 
 /// 96-byte world-space OBB decal layer payload (matches `GpuDecal` in `shaders.metal`).
 #[repr(C)]
@@ -249,6 +251,28 @@ pub struct PackedNonGeometryArrays {
     pub has_transmissive: bool,
     pub has_alpha_mask: bool,
     pub has_area_lights: bool,
+    pub has_any_trans: bool,
+    pub has_blend_or_coll: bool,
+    pub has_detail: bool,
+    pub has_svm: bool,
+    pub is_flat_env: bool,
+    pub has_sss: bool,
+    pub has_voxel_vol: bool,
+    pub has_hair: bool,
+    pub has_caustics: bool,
+    pub has_light_link: bool,
+    pub voxel_data: Vec<[f32; 4]>,
+    pub obj_link_masks: Vec<[u32; 2]>,
+}
+
+/// Pack per-object `[light_link_bits, shadow_link_bits]` indexed by `obj.id`.
+pub fn pack_obj_link_masks(scene: &Scene) -> Vec<[u32; 2]> {
+    let max_id = scene.objects.iter().map(|o| o.id as usize).max().unwrap_or(0);
+    let mut masks = vec![[1u32, 1u32]; (max_id + 1).max(1)];
+    for o in &scene.objects {
+        masks[o.id as usize] = [o.light_link_bits, o.shadow_link_bits];
+    }
+    masks
 }
 
 #[inline(always)]
@@ -291,7 +315,10 @@ pub fn plan_instanced_scene_opts(
     let mat_is_alpha: Vec<bool> = scene
         .materials
         .iter()
-        .map(|m| (m.pbr.flags & LOBE_ALPHA_MASK) != 0)
+        .map(|m| {
+            (m.pbr.flags & LOBE_ALPHA_MASK) != 0
+                || ((m.pbr.flags & LOBE_ALPHA_BLEND) != 0 && m.pbr.opacity < 0.985)
+        })
         .collect();
     let mat_is_trans: Vec<bool> = scene
         .materials
@@ -597,6 +624,7 @@ pub fn pack_lights_only(scene: &Scene) -> (Vec<GpuLight>, bool) {
             w.max(1e-4)
         })
         .collect();
+    let (_, lg_map) = scene.resolve_light_groups(true);
     let total_w: f32 = weights.iter().sum::<f32>().max(1e-5);
     let mut cdf_acc = 0.0f32;
     let n_lights = scene.lights.len();
@@ -604,7 +632,10 @@ pub fn pack_lights_only(scene: &Scene) -> (Vec<GpuLight>, bool) {
         let prob = (weights[li] / total_w).max(1e-6);
         cdf_acc += prob;
         let cdf = if li + 1 == n_lights { 1.0 } else { cdf_acc.min(1.0) };
-        let cdf_info = [prob, cdf, weights[li], 0.0];
+        let lg_idx = lg_map.get(li).copied().unwrap_or(0) as u32;
+        let cdf_info = [prob, cdf, weights[li], f32::from_bits(lg_idx)];
+        let ll_bits = f32::from_bits(l.light_link_mask);
+        let sl_bits = f32::from_bits(l.shadow_link_mask);
         let rad = l.radiance();
         let (id, scale) = l.angular_profile.map_or((-1.0, 0.0), |(id, scale)| (id as f32, scale));
         let profile = [id, scale, u8::from(l.visible_camera) as f32, l.falloff_smooth];
@@ -618,7 +649,7 @@ pub fn pack_lights_only(scene: &Scene) -> (Vec<GpuLight>, bool) {
                 color_sy: [l.color.x * l.power, l.color.y * l.power, l.color.z * l.power, 0.0],
                 extra: [angular_diameter_rad, 0.0, prob, 1.0],
                 cdf_info,
-                shape: [0.0, PI, 0.0, 0.0],
+                shape: [0.0, PI, ll_bits, sl_bits],
             }),
             LightKind::Point { radius } => lights.push(GpuLight {
                 profile,
@@ -628,7 +659,7 @@ pub fn pack_lights_only(scene: &Scene) -> (Vec<GpuLight>, bool) {
                 color_sy: [rad.x, rad.y, rad.z, 0.0],
                 extra: [0.0, radius, prob, 1.0],
                 cdf_info,
-                shape: [0.0, PI, 0.0, 0.0],
+                shape: [0.0, PI, ll_bits, sl_bits],
             }),
             LightKind::Spot { radius, outer_angle_rad, blend } => lights.push(GpuLight {
                 profile,
@@ -638,7 +669,7 @@ pub fn pack_lights_only(scene: &Scene) -> (Vec<GpuLight>, bool) {
                 color_sy: [rad.x, rad.y, rad.z, outer_angle_rad],
                 extra: [blend, radius, prob, 1.0],
                 cdf_info,
-                shape: [0.0, PI, 0.0, 0.0],
+                shape: [0.0, PI, ll_bits, sl_bits],
             }),
             LightKind::AreaRect { size_x, size_y, spread_rad } => {
                 has_area_lights = true;
@@ -651,7 +682,7 @@ pub fn pack_lights_only(scene: &Scene) -> (Vec<GpuLight>, bool) {
                     color_sy: [rad.x, rad.y, rad.z, size_y],
                     extra: [lu.x, lu.y, lu.z, prob],
                     cdf_info,
-                    shape: [feather, spread_rad, 0.0, 0.0],
+                    shape: [feather, spread_rad, ll_bits, sl_bits],
                 });
             }
             LightKind::AreaDisk { radius, spread_rad } => {
@@ -665,7 +696,7 @@ pub fn pack_lights_only(scene: &Scene) -> (Vec<GpuLight>, bool) {
                     color_sy: [rad.x, rad.y, rad.z, PI * radius * radius],
                     extra: [lu.x, lu.y, lu.z, prob],
                     cdf_info,
-                    shape: [feather, spread_rad, 0.0, 0.0],
+                    shape: [feather, spread_rad, ll_bits, sl_bits],
                 });
             }
         }
@@ -693,6 +724,7 @@ pub fn pack_env_header_only(scene: &Scene, env: &BakedEnv) -> GpuEnvHeader {
         sh_l2[i] = [env.sh_l2[i].x, env.sh_l2[i].y, env.sh_l2[i].z, 0.0];
     }
     let skip_env_nee = matches!(scene.env.preset, jolteon_ir::EnvPreset::Solid(_))
+        || env.is_flat
         || env.pixels.iter().all(|p| p.luminance() <= 1e-5);
     let env_tw = if skip_env_nee { 0.0f32 } else { env.total_weight };
     let mip0_offset = env.pixels.len() as u32;
@@ -700,6 +732,7 @@ pub fn pack_env_header_only(scene: &Scene, env: &BakedEnv) -> GpuEnvHeader {
     let num_mips = env.spec_mips.len() as u32;
     let vol = scene.volume;
     let vol_col = vol.clamped_color();
+    let use_alias = u32::from(env.alias_prob.len() == env.width * env.height && !env.alias_prob.is_empty());
     GpuEnvHeader {
         sh_l2,
         dims: [
@@ -709,7 +742,7 @@ pub fn pack_env_header_only(scene: &Scene, env: &BakedEnv) -> GpuEnvHeader {
             env.rotation_rad.to_bits(),
         ],
         mip_info: [mip0_offset, mip0_w, mip0_h, num_mips],
-        _pad: [env.bg_blur.to_bits(), env.bg_exposure_scale.to_bits(), 0, 0],
+        _pad: [env.bg_blur.to_bits(), env.bg_exposure_scale.to_bits(), u32::from(skip_env_nee), use_alias],
         vol_sigma: [vol_col.x, vol_col.y, vol_col.z, vol.density.max(0.0)],
         vol_params: [
             vol.clamped_anisotropy(),
@@ -737,8 +770,14 @@ pub fn pack_env_only(
         }
     }
     let env_header = pack_env_header_only(scene, env);
-    let row_cdf = if env.row_cdf.is_empty() { vec![0.0] } else { env.row_cdf.clone() };
-    let cond_cdf = if env.cond_cdf.is_empty() { vec![0.0] } else { env.cond_cdf.clone() };
+    let (row_cdf, cond_cdf) = if env_header._pad[3] != 0 {
+        let idx_bits: Vec<f32> = env.alias_idx.iter().map(|&i| f32::from_bits(i)).collect();
+        (env.alias_prob.clone(), idx_bits)
+    } else {
+        let rc = if env.row_cdf.is_empty() { vec![0.0] } else { env.row_cdf.clone() };
+        let cc = if env.cond_cdf.is_empty() { vec![0.0] } else { env.cond_cdf.clone() };
+        (rc, cc)
+    };
     (env_header, env_pixels, row_cdf, cond_cdf)
 }
 
@@ -1080,15 +1119,62 @@ pub fn pack_scene_metadata_only(
     // 2. Materials
     let mut has_transmissive = plan_has_trans;
     let mut has_alpha_mask = plan_has_alpha;
+    let mut has_any_trans = plan_has_trans;
+    let mut has_blend_or_coll = false;
+    let mut has_detail = false;
+    let mut has_svm = false;
+    let mut has_sss = false;
+    let mut has_hair = false;
+    let mut has_caustics = false;
     let mut shader_ops = Vec::new();
     let mut materials = Vec::with_capacity(scene.materials.len().max(1));
     for mat in &scene.materials {
         let p = &mat.pbr;
+        if (p.flags & LOBE_HAIR) != 0 {
+            has_hair = true;
+        }
+        if (p.flags & LOBE_CAUSTIC_CASTER) != 0
+            && p.transmission_weight > 0.3
+            && p.specular_roughness <= 0.15
+        {
+            has_caustics = true;
+        }
         if (p.flags & LOBE_TRANSMISSION) != 0 && p.transmission_weight > 0.3 {
             has_transmissive = true;
         }
-        if (p.flags & LOBE_ALPHA_MASK) != 0 {
+        if p.transmission_weight > 1e-4 || p.diffuse_transmission_weight > 1e-4 {
+            has_any_trans = true;
+        }
+        if (p.flags & LOBE_HAIR) == 0
+            && p.sss_weight > 1e-4
+            && (p.sss_radius[0].max(p.sss_radius[1]).max(p.sss_radius[2])) > 1e-6
+        {
+            has_sss = true;
+        }
+        if (p.flags & LOBE_ALPHA_MASK) != 0
+            || ((p.flags & LOBE_ALPHA_BLEND) != 0 && p.opacity < 0.985)
+        {
             has_alpha_mask = true;
+        }
+        if ((p.flags & LOBE_ALPHA_BLEND) != 0 && p.opacity < 0.985) || mat.detail.is_collimated() {
+            has_blend_or_coll = true;
+        }
+        if !mat.svm.is_empty() {
+            has_svm = true;
+        }
+        {
+            let d = &mat.detail;
+            if d.bevel_radius > 1e-6
+                || d.grain_kind != GrainKind::None
+                || d.smudge_roughness > 1e-4
+                || d.edge_wear > 1e-4
+                || d.cavity_dirt > 1e-4
+                || d.joint_grime > 1e-4
+                || d.dust > 1e-4
+                || d.scratches > 1e-4
+            {
+                has_detail = true;
+            }
         }
         let mt = &mat.textures;
         let tid = |o: Option<u32>| o.map(|v| v as i32).unwrap_or(-1);
@@ -1115,7 +1201,12 @@ pub fn pack_scene_metadata_only(
         let coll_len = coll_ax.len();
         let coll_norm = if coll_len > 1e-4 { coll_ax * (1.0 / coll_len) } else { Vec3::ZERO };
         materials.push(GpuMaterial {
-            specular_color: [p.specular_color[0], p.specular_color[1], p.specular_color[2], 0.0],
+            specular_color: [
+                p.specular_color[0],
+                p.specular_color[1],
+                p.specular_color[2],
+                p.sss_anisotropy.clamp(-0.9, 0.9),
+            ],
             shader_range: [
                 offset,
                 count as u32,
@@ -1169,7 +1260,13 @@ pub fn pack_scene_metadata_only(
             det5: [det.dust_color[0], det.dust_color[1], det.dust_color[2], det.scratches],
             det6: [det.scratch_depth, p.specular_anisotropy, p.specular_rotation, p.coat_darkening],
             det7: [coll_norm.x, coll_norm.y, coll_norm.z, det.eyebox_cos],
-            det8: [det.laser_speckle, det.speckle_scale, triplanar_scale, 0.0],
+            det8: [det.laser_speckle, det.speckle_scale, triplanar_scale, p.diffuse_transmission_weight.clamp(0.0, 1.0)],
+            sss_params: [
+                p.sss_radius[0].max(0.0),
+                p.sss_radius[1].max(0.0),
+                p.sss_radius[2].max(0.0),
+                p.sss_weight.clamp(0.0, 1.0),
+            ],
         });
     }
     if shader_ops.is_empty() {
@@ -1190,6 +1287,7 @@ pub fn pack_scene_metadata_only(
             w.max(1e-4)
         })
         .collect();
+    let (_, lg_map) = scene.resolve_light_groups(true);
     let total_w: f32 = weights.iter().sum::<f32>().max(1e-5);
     let mut cdf_acc = 0.0f32;
     let n_lights = scene.lights.len();
@@ -1197,7 +1295,10 @@ pub fn pack_scene_metadata_only(
         let prob = (weights[li] / total_w).max(1e-6);
         cdf_acc += prob;
         let cdf = if li + 1 == n_lights { 1.0 } else { cdf_acc.min(1.0) };
-        let cdf_info = [prob, cdf, weights[li], 0.0];
+        let lg_idx = lg_map.get(li).copied().unwrap_or(0) as u32;
+        let cdf_info = [prob, cdf, weights[li], f32::from_bits(lg_idx)];
+        let ll_bits = f32::from_bits(l.light_link_mask);
+        let sl_bits = f32::from_bits(l.shadow_link_mask);
         let rad = l.radiance();
         let (id, scale) = l.angular_profile.map_or((-1.0, 0.0), |(id, scale)| (id as f32, scale));
         let profile = [id, scale, u8::from(l.visible_camera) as f32, l.falloff_smooth];
@@ -1211,7 +1312,7 @@ pub fn pack_scene_metadata_only(
                 color_sy: [l.color.x * l.power, l.color.y * l.power, l.color.z * l.power, 0.0],
                 extra: [angular_diameter_rad, 0.0, prob, 1.0],
                 cdf_info,
-                shape: [0.0, PI, 0.0, 0.0],
+                shape: [0.0, PI, ll_bits, sl_bits],
             }),
             LightKind::Point { radius } => lights.push(GpuLight {
                 profile,
@@ -1221,7 +1322,7 @@ pub fn pack_scene_metadata_only(
                 color_sy: [rad.x, rad.y, rad.z, 0.0],
                 extra: [0.0, radius, prob, 1.0],
                 cdf_info,
-                shape: [0.0, PI, 0.0, 0.0],
+                shape: [0.0, PI, ll_bits, sl_bits],
             }),
             LightKind::Spot { radius, outer_angle_rad, blend } => lights.push(GpuLight {
                 profile,
@@ -1231,7 +1332,7 @@ pub fn pack_scene_metadata_only(
                 color_sy: [rad.x, rad.y, rad.z, outer_angle_rad],
                 extra: [blend, radius, prob, 1.0],
                 cdf_info,
-                shape: [0.0, PI, 0.0, 0.0],
+                shape: [0.0, PI, ll_bits, sl_bits],
             }),
             LightKind::AreaRect { size_x, size_y, spread_rad } => {
                 has_area_lights = true;
@@ -1244,7 +1345,7 @@ pub fn pack_scene_metadata_only(
                     color_sy: [rad.x, rad.y, rad.z, size_y],
                     extra: [lu.x, lu.y, lu.z, prob],
                     cdf_info,
-                    shape: [feather, spread_rad, 0.0, 0.0],
+                    shape: [feather, spread_rad, ll_bits, sl_bits],
                 });
             }
             LightKind::AreaDisk { radius, spread_rad } => {
@@ -1258,7 +1359,7 @@ pub fn pack_scene_metadata_only(
                     color_sy: [rad.x, rad.y, rad.z, PI * radius * radius],
                     extra: [lu.x, lu.y, lu.z, prob],
                     cdf_info,
-                    shape: [feather, spread_rad, 0.0, 0.0],
+                    shape: [feather, spread_rad, ll_bits, sl_bits],
                 });
             }
         }
@@ -1372,6 +1473,16 @@ pub fn pack_scene_metadata_only(
         decals.push(GpuDecal::default());
     }
 
+    let (env_row_cdf, env_cond_cdf) = if env_header._pad[3] != 0 {
+        let idx_bits: Vec<f32> = env.alias_idx.iter().map(|&i| f32::from_bits(i)).collect();
+        (env.alias_prob.clone(), idx_bits)
+    } else {
+        (env.row_cdf.clone(), env.cond_cdf.clone())
+    };
+    let (has_voxel_vol, voxel_data) = pack_voxel_volume(scene.voxel_volume.as_deref());
+    let has_light_link = scene.has_light_linking();
+    let obj_link_masks = pack_obj_link_masks(scene);
+    let is_flat_env = env_header._pad[2] != 0;
     PackedNonGeometryArrays {
         materials,
         shader_ops,
@@ -1382,12 +1493,87 @@ pub fn pack_scene_metadata_only(
         num_decals,
         env_header,
         env_pixels,
-        env_row_cdf: env.row_cdf.clone(),
-        env_cond_cdf: env.cond_cdf.clone(),
+        env_row_cdf,
+        env_cond_cdf,
         has_transmissive,
         has_alpha_mask,
         has_area_lights,
+        has_any_trans,
+        has_blend_or_coll,
+        has_detail,
+        has_svm,
+        is_flat_env,
+        has_sss,
+        has_voxel_vol,
+        has_hair,
+        has_caustics,
+        has_light_link,
+        voxel_data,
+        obj_link_masks,
     }
+}
+
+/// Pack an optional `VoxelVolume` into one contiguous `float4` GPU buffer:
+/// - `[0]`: `bmin.xyz, density_scale`
+/// - `[1]`: `bmax.xyz, global_majorant`
+/// - `[2]`: `albedo.xyz, anisotropy`
+/// - `[3]`: `bits(nx), bits(ny), bits(nz), emission_scale`
+/// - `[4]`: `bits(mx), bits(my), bits(mz), temperature_scale`
+/// - `[5]`: `ambient_k, bits(flags), bits(maj_offset), bits(vox_offset)`
+/// - `[maj_offset .. vox_offset)`: `macro_majorants` packed 4 floats per `float4`
+/// - `[vox_offset .. end)`: dense `[density, temp, flame, 0.0]` per voxel (`x + nx*(y + ny*z)`).
+pub fn pack_voxel_volume(vol: Option<&jolteon_ir::VoxelVolume>) -> (bool, Vec<[f32; 4]>) {
+    let Some(v) = vol.filter(|vv| vv.is_active()) else {
+        return (false, vec![[0.0; 4]; 6]);
+    };
+    let [nx, ny, nz] = v.dims;
+    let [mx, my, mz] = v.macro_dims;
+    let maj_len = v.macro_majorants.len();
+    let maj_vec4s = maj_len.div_ceil(4);
+    let maj_offset = 6u32;
+    let vox_offset = maj_offset + maj_vec4s as u32;
+    let n_vox = v.density.len();
+    let has_temp = !v.temperature.is_empty();
+    let has_flame = !v.flame.is_empty();
+    let flags = u32::from(has_temp) | (u32::from(has_flame) << 1);
+
+    let mut out = Vec::with_capacity(vox_offset as usize + n_vox);
+    out.push([v.bounds_min.x, v.bounds_min.y, v.bounds_min.z, v.density_scale]);
+    out.push([v.bounds_max.x, v.bounds_max.y, v.bounds_max.z, v.global_majorant]);
+    out.push([v.albedo.x, v.albedo.y, v.albedo.z, v.anisotropy]);
+    out.push([
+        f32::from_bits(nx),
+        f32::from_bits(ny),
+        f32::from_bits(nz),
+        v.emission_scale,
+    ]);
+    out.push([
+        f32::from_bits(mx),
+        f32::from_bits(my),
+        f32::from_bits(mz),
+        v.temperature_scale,
+    ]);
+    out.push([
+        v.ambient_k,
+        f32::from_bits(flags),
+        f32::from_bits(maj_offset),
+        f32::from_bits(vox_offset),
+    ]);
+
+    for chunk in v.macro_majorants.chunks(4) {
+        let mut slot = [0.0f32; 4];
+        for (i, &m) in chunk.iter().enumerate() {
+            slot[i] = m;
+        }
+        out.push(slot);
+    }
+    for i in 0..n_vox {
+        let d = v.density[i];
+        let t = if has_temp { v.temperature[i] } else { 0.0 };
+        let f = if has_flame { v.flame[i] } else { 0.0 };
+        out.push([d, t, f, 0.0]);
+    }
+    (true, out)
 }
 
 #[allow(clippy::too_many_arguments)]

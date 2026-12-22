@@ -20,6 +20,11 @@ pub struct BakedEnv {
     /// proportional to its luminance times its solid angle.
     pub row_cdf: Vec<f32>,
     pub cond_cdf: Vec<f32>,
+    /// Vose O(1) alias table over all `width * height` equirectangular texels for divergence-free GPU/CPU sampling.
+    pub alias_prob: Vec<f32>,
+    pub alias_idx: Vec<u32>,
+    /// True when the environment radiance is spatially uniform (flat sky: BSDF continuation hits sky directly, no env NEE shadow rays needed).
+    pub is_flat: bool,
     pub total_weight: f32,
     pub rotation_rad: f32,
     pub exposure_scale: f32,
@@ -162,6 +167,53 @@ impl BakedEnv {
             row_cdf[height - 1] = 1.0;
         }
 
+        // 4. Build Vose O(1) Alias Table over all `width * height` texels + flat-environment check
+        let n_tex = width * height;
+        let mut alias_prob = vec![1.0f32; n_tex];
+        let mut alias_idx = vec![0u32; n_tex];
+        let mut min_lum = f32::INFINITY;
+        let mut max_lum = 0.0f32;
+        if total_weight > 0.0 && n_tex > 0 {
+            let mut scaled = vec![0.0f64; n_tex];
+            let mut small = Vec::with_capacity(n_tex);
+            let mut large = Vec::with_capacity(n_tex);
+            let scale_k = (n_tex as f64) / (total_weight as f64);
+            for y in 0..height {
+                let sin_t = row_mean_sin(y, height) as f64;
+                let row_off = y * width;
+                for x in 0..width {
+                    let lum = pixels[row_off + x].luminance();
+                    if lum < min_lum { min_lum = lum; }
+                    if lum > max_lum { max_lum = lum; }
+                    let w = (lum.max(1e-5) as f64) * sin_t * scale_k;
+                    let idx = row_off + x;
+                    scaled[idx] = w;
+                    if w < 1.0 {
+                        small.push(idx);
+                    } else {
+                        large.push(idx);
+                    }
+                }
+            }
+            while let (Some(s), Some(l)) = (small.pop(), large.pop()) {
+                alias_prob[s] = (scaled[s] as f32).clamp(0.0, 1.0);
+                alias_idx[s] = l as u32;
+                scaled[l] = (scaled[l] + scaled[s]) - 1.0;
+                if scaled[l] < 1.0 {
+                    small.push(l);
+                } else {
+                    large.push(l);
+                }
+            }
+            for idx in large.into_iter().chain(small.into_iter()) {
+                alias_prob[idx] = 1.0;
+                alias_idx[idx] = idx as u32;
+            }
+        }
+        let is_flat = matches!(cfg.preset, EnvPreset::Solid(_))
+            || max_lum <= 1e-5
+            || (min_lum.is_finite() && max_lum <= min_lum * 1.02 + 1e-5);
+
         Self {
             width,
             height,
@@ -170,6 +222,9 @@ impl BakedEnv {
             spec_mips,
             row_cdf,
             cond_cdf,
+            alias_prob,
+            alias_idx,
+            is_flat,
             total_weight,
             rotation_rad,
             exposure_scale,
@@ -1402,6 +1457,54 @@ mod tests {
         assert!(
             peak_blur < peak_sharp * 0.25,
             "expected blurred & dimmed backdrop ({peak_blur}) << sharp ({peak_sharp})"
+        );
+    }
+
+    #[test]
+    fn vose_alias_table_and_flat_env_detection_are_exact() {
+        let solid = BakedEnv::build(&EnvConfig {
+            preset: EnvPreset::Solid(Vec3::splat(1.0)),
+            ..EnvConfig::default()
+        });
+        assert!(solid.is_flat, "solid env must be flagged is_flat");
+
+        let sky = BakedEnv::build(&EnvConfig {
+            preset: EnvPreset::ClearDaySky,
+            ..EnvConfig::default()
+        });
+        assert!(!sky.is_flat, "ClearDaySky must not be flagged is_flat");
+        let n = sky.width * sky.height;
+        assert_eq!(sky.alias_prob.len(), n);
+        assert_eq!(sky.alias_idx.len(), n);
+        // Verify exact discrete probability mass reconstruction:
+        // P(cell i) = (alias_prob[i] + sum_{j: alias_idx[j] == i} (1 - alias_prob[j])) / N
+        let mut recon = vec![0.0f64; n];
+        for i in 0..n {
+            let p = sky.alias_prob[i] as f64;
+            assert!((0.0..=1.0001).contains(&p), "alias_prob[{i}]={p} out of range");
+            let a = sky.alias_idx[i] as usize;
+            assert!(a < n, "alias_idx[{i}]={a} out of bounds");
+            recon[i] += p / n as f64;
+            recon[a] += (1.0 - p) / n as f64;
+        }
+        let mut expected = vec![0.0f64; n];
+        let mut sum_w = 0.0f64;
+        for y in 0..sky.height {
+            let sin_t = (((y as f32 + 0.5) / sky.height as f32) * PI).sin().max(1e-4) as f64;
+            for x in 0..sky.width {
+                let idx = y * sky.width + x;
+                let w = (sky.pixels[idx].luminance().max(1e-5) as f64) * sin_t;
+                expected[idx] = w;
+                sum_w += w;
+            }
+        }
+        let mut max_err = 0.0f64;
+        for i in 0..n {
+            max_err = max_err.max((recon[i] - expected[i] / sum_w).abs());
+        }
+        assert!(
+            max_err < 1e-6,
+            "Vose alias distribution max error too large: {max_err:.2e}"
         );
     }
 }

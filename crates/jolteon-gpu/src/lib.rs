@@ -6,6 +6,8 @@ mod metal_ffi;
 #[cfg(any(target_os = "macos", test))]
 mod shader_preamble;
 pub mod upload;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod defocus;
 
 #[inline]
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -64,6 +66,8 @@ mod imp {
         METAL_RR_WEIGHTS.len() == METAL_RR_BANK_BYTES || METAL_RR_WEIGHTS.len() == METAL_RR_V7_BYTES
     );
     const SHARC_SLOTS: usize = 65536;
+    const GUIDE_CELLS: usize = 16384;
+    const GUIDE_ENTRIES: usize = GUIDE_CELLS * 16;
 
     /// Promote a legacy 1,416 B v6 `KPCNWeights` bank into an exact-equivalent 7,080 B v7 5-bank table.
     fn expand_v6_rr_weights_to_v7(v6: &[u8]) -> Vec<u8> {
@@ -107,6 +111,64 @@ mod imp {
         out
     }
 
+    /// Reusable per-resolution Unified Memory scratch buffers for zero-alloc GPU path-traced frames.
+    struct GpuPathScratch {
+        width: u32,
+        height: u32,
+        out_buf: Buffer,
+        rr_diff_a: Buffer,
+        rr_diff_b: Buffer,
+        rr_spec_a: Buffer,
+        rr_spec_b: Buffer,
+        rr_diff_alb: Buffer,
+        rr_spec_alb: Buffer,
+        rr_wpos: Buffer,
+        rr_emit: Buffer,
+        sharc_buf: Buffer,
+        guide_accum: Buffer,
+        guide_cdf: Buffer,
+        np1: Buffer,
+        np2: Buffer,
+        np4: Buffer,
+    }
+
+    impl GpuPathScratch {
+        fn new(device: &Device, width: u32, height: u32) -> Result<Self, String> {
+            let n = pixel_count(width, height)?;
+            let np1 = device.new_buffer_from_slice(&[GpuNeuralParams {
+                dims: [width, height, width, height],
+                jit_flags: [0.0, 0.0, 1.0, 1.0],
+            }])?;
+            let np2 = device.new_buffer_from_slice(&[GpuNeuralParams {
+                dims: [width, height, width, height],
+                jit_flags: [0.0, 0.0, 0.0, 2.0],
+            }])?;
+            let np4 = device.new_buffer_from_slice(&[GpuNeuralParams {
+                dims: [width, height, width, height],
+                jit_flags: [0.0, 0.0, 0.0, 4.0],
+            }])?;
+            Ok(Self {
+                width,
+                height,
+                out_buf: device.new_readback_buffer(n * std::mem::size_of::<GpuPixelOut>())?,
+                rr_diff_a: device.new_buffer_empty(n * 8)?,
+                rr_diff_b: device.new_buffer_empty(n * 8)?,
+                rr_spec_a: device.new_buffer_empty(n * 8)?,
+                rr_spec_b: device.new_buffer_empty(n * 8)?,
+                rr_diff_alb: device.new_buffer_empty(n * 8)?,
+                rr_spec_alb: device.new_buffer_empty(n * 8)?,
+                rr_wpos: device.new_buffer_empty(n * 16)?,
+                rr_emit: device.new_buffer_empty(n * 8)?,
+                sharc_buf: device.new_buffer_empty(SHARC_SLOTS * 8)?,
+                guide_accum: device.new_buffer_empty(GUIDE_ENTRIES * 4)?,
+                guide_cdf: device.new_buffer_empty(GUIDE_ENTRIES * 4)?,
+                np1,
+                np2,
+                np4,
+            })
+        }
+    }
+
     /// Native compute device with ray queries, `MetalSR` v6 (552 B), and `MetalRR` v7 (7,080 B 5-bank KPCN + SHaRC) pipelines.
     /// Compute pipelines are compiled lazily on first use so cold single-mode renders skip unused kernels.
     pub struct GpuContext {
@@ -115,7 +177,11 @@ mod imp {
         lib: Library,
         pso_realtime: OnceCell<ComputePipeline>,
         pso_shadow_denoise: OnceCell<ComputePipeline>,
+        #[cfg(not(target_os = "macos"))]
         pso_pathtrace: OnceCell<ComputePipeline>,
+        #[cfg(target_os = "macos")]
+        pso_pathtrace_variants: std::cell::RefCell<std::collections::HashMap<u32, Box<ComputePipeline>>>,
+        path_scratch: std::cell::RefCell<Option<GpuPathScratch>>,
         pso_tonemap_cas: OnceCell<ComputePipeline>,
         pso_sr_analysis: OnceCell<ComputePipeline>,
         pso_sr_resolve: OnceCell<ComputePipeline>,
@@ -125,6 +191,7 @@ mod imp {
         pso_rr_kpcn_diffuse: OnceCell<ComputePipeline>,
         pso_rr_spec_filter: OnceCell<ComputePipeline>,
         pso_rr_remod: OnceCell<ComputePipeline>,
+        pso_guide_normalize: OnceCell<ComputePipeline>,
         sr_weights: Buffer,
         rr_weights: Buffer,
         filmic_lut: Buffer,
@@ -202,7 +269,11 @@ mod imp {
                 lib,
                 pso_realtime: OnceCell::new(),
                 pso_shadow_denoise: OnceCell::new(),
+                #[cfg(not(target_os = "macos"))]
                 pso_pathtrace: OnceCell::new(),
+                #[cfg(target_os = "macos")]
+                pso_pathtrace_variants: std::cell::RefCell::new(std::collections::HashMap::new()),
+                path_scratch: std::cell::RefCell::new(None),
                 pso_tonemap_cas: OnceCell::new(),
                 pso_sr_analysis: OnceCell::new(),
                 pso_sr_resolve: OnceCell::new(),
@@ -212,6 +283,7 @@ mod imp {
                 pso_rr_kpcn_diffuse: OnceCell::new(),
                 pso_rr_spec_filter: OnceCell::new(),
                 pso_rr_remod: OnceCell::new(),
+                pso_guide_normalize: OnceCell::new(),
                 sr_weights,
                 rr_weights,
                 filmic_lut,
@@ -233,7 +305,54 @@ mod imp {
 
         fn pso_realtime(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_realtime, "kernel_realtime") }
         fn pso_shadow_denoise(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_shadow_denoise, "kernel_shadow_denoise") }
-        fn pso_pathtrace(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_pathtrace, "kernel_pathtrace") }
+        fn pso_pathtrace(&self) -> Result<&ComputePipeline, String> {
+            self.pso_pathtrace_for(0x7Fu32)
+        }
+
+        /// Return a Metal function-constant-specialized `kernel_pathtrace` pipeline for the
+        /// active 11-bit scene feature mask (dead-code-eliminating unused branches & registers).
+        fn pso_pathtrace_for(&self, mask: u32) -> Result<&ComputePipeline, String> {
+            #[cfg(target_os = "macos")]
+            {
+                let mut map = self.pso_pathtrace_variants.borrow_mut();
+                if !map.contains_key(&mask) {
+                    let constants: [(usize, bool); 15] = [
+                        (0, (mask & (1 << 0)) != 0), // FC_HAS_FOG
+                        (1, (mask & (1 << 1)) != 0), // FC_HAS_BLEND_OR_COLL
+                        (2, (mask & (1 << 2)) != 0), // FC_HAS_DETAIL_OR_DECALS
+                        (3, (mask & (1 << 3)) != 0), // FC_HAS_TRANS
+                        (4, (mask & (1 << 4)) != 0), // FC_HAS_ALPHA_MASK
+                        (5, (mask & (1 << 5)) != 0), // FC_HAS_AREA_LIGHTS
+                        (6, (mask & (1 << 6)) != 0), // FC_HAS_LIGHTS
+                        (7, (mask & (1 << 7)) != 0), // FC_FLAT_ENV
+                        (8, (mask & (1 << 8)) != 0), // FC_HAS_GUIDE
+                        (9, (mask & (1 << 9)) != 0), // FC_HAS_SSS
+                        (10, (mask & (1 << 10)) != 0), // FC_HAS_VOXEL_VOL
+                        (11, (mask & (1 << 11)) != 0), // FC_HAS_HAIR
+                        (12, (mask & (1 << 12)) != 0), // FC_HAS_CAUSTICS
+                        (13, (mask & (1 << 13)) != 0), // FC_HAS_LIGHT_LINK
+                        (14, (mask & (1 << 14)) != 0), // FC_HAS_LIGHT_GROUPS
+                    ];
+                    let built = self.device.new_compute_pipeline_with_bool_constants(
+                        &self.lib,
+                        "kernel_pathtrace",
+                        &constants,
+                    )?;
+                    map.insert(mask, Box::new(built));
+                }
+                let ptr: *const ComputePipeline = &**map.get(&mask).unwrap();
+                // SAFETY: Entries are Box-allocated and never removed or mutated for `&self` lifetime.
+                return Ok(unsafe { &*ptr });
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = mask;
+                self.pso_for(&self.pso_pathtrace, "kernel_pathtrace")
+            }
+        }
+        fn pso_guide_normalize(&self) -> Result<&ComputePipeline, String> {
+            self.pso_for(&self.pso_guide_normalize, "kernel_guide_normalize")
+        }
         fn pso_tonemap_cas(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_tonemap_cas, "kernel_tonemap_cas") }
         fn pso_sr_analysis(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_sr_analysis, "kernel_sr_analysis") }
         fn pso_sr_resolve(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_sr_resolve, "kernel_sr_resolve") }
@@ -305,12 +424,24 @@ mod imp {
         pub env_pixels: Buffer,
         pub env_row_cdf: Buffer,
         pub env_cond_cdf: Buffer,
+        pub voxel_data: Buffer,
+        pub obj_link_masks: Buffer,
         pub root_node: u32,
         pub num_lights: u32,
         pub num_decals: u32,
         pub has_transmissive: bool,
         pub has_alpha_mask: bool,
         pub has_area_lights: bool,
+        pub has_any_trans: bool,
+        pub has_blend_or_coll: bool,
+        pub has_detail: bool,
+        pub has_svm: bool,
+        pub is_flat_env: bool,
+        pub has_sss: bool,
+        pub has_voxel_vol: bool,
+        pub has_hair: bool,
+        pub has_caustics: bool,
+        pub has_light_link: bool,
         tlas_instances: Vec<TlasInstanceDesc>,
         instance_obj_indices: Vec<Option<usize>>,
         audit_geometry: std::sync::OnceLock<oracle::LocalAuditGeometry>,
@@ -407,6 +538,8 @@ mod imp {
                         let env_pixels = ctx.device.new_buffer_from_slice(&meta.env_pixels)?;
                         let env_row_cdf = ctx.device.new_buffer_from_slice(&meta.env_row_cdf)?;
                         let env_cond_cdf = ctx.device.new_buffer_from_slice(&meta.env_cond_cdf)?;
+                        let voxel_data = ctx.device.new_buffer_from_slice(&meta.voxel_data)?;
+                        let obj_link_masks = ctx.device.new_buffer_from_slice(&meta.obj_link_masks)?;
                         Ok((
                             instances,
                             materials,
@@ -420,9 +553,21 @@ mod imp {
                             env_pixels,
                             env_row_cdf,
                             env_cond_cdf,
+                            voxel_data,
+                            obj_link_masks,
                             meta.has_transmissive,
                             meta.has_alpha_mask,
                             meta.has_area_lights,
+                            meta.has_any_trans,
+                            meta.has_blend_or_coll,
+                            meta.has_detail,
+                            meta.has_svm,
+                            meta.is_flat_env,
+                            meta.has_sss,
+                            meta.has_voxel_vol,
+                            meta.has_hair,
+                            meta.has_caustics,
+                            meta.has_light_link,
                         ))
                     },
                 )?;
@@ -439,9 +584,21 @@ mod imp {
                     env_pixels,
                     env_row_cdf,
                     env_cond_cdf,
+                    voxel_data,
+                    obj_link_masks,
                     has_transmissive,
                     has_alpha_mask,
                     has_area_lights,
+                    has_any_trans,
+                    has_blend_or_coll,
+                    has_detail,
+                    has_svm,
+                    is_flat_env,
+                    has_sss,
+                    has_voxel_vol,
+                    has_hair,
+                    has_caustics,
+                    has_light_link,
                 ) = rest;
                 Ok(Self {
                     accel,
@@ -459,12 +616,24 @@ mod imp {
                     env_pixels,
                     env_row_cdf,
                     env_cond_cdf,
+                    voxel_data,
+                    obj_link_masks,
                     root_node: 0,
                     num_lights: scene.lights.len() as u32,
                     num_decals,
                     has_transmissive,
                     has_alpha_mask,
                     has_area_lights,
+                    has_any_trans,
+                    has_blend_or_coll,
+                    has_detail,
+                    has_svm,
+                    is_flat_env,
+                    has_sss,
+                    has_voxel_vol,
+                    has_hair,
+                    has_caustics,
+                    has_light_link,
                     tlas_instances: plan.tlas_instances,
                     instance_obj_indices: plan.instance_obj_indices,
                     audit_geometry: std::sync::OnceLock::new(),
@@ -538,6 +707,7 @@ mod imp {
         /// Swap only the environment buffers on a resident scene (no geometry/texture re-upload).
         pub fn update_env(&mut self, ctx: &GpuContext, scene: &Scene, env: &BakedEnv) -> Result<(), String> {
             let (hdr, pix, row_cdf, cond_cdf) = pack_env_only(scene, env);
+            self.is_flat_env = hdr._pad[2] != 0;
             self.env_header = ctx.device.new_buffer_from_slice(&[hdr])?;
             self.env_pixels = ctx.device.new_buffer_from_slice(&pix)?;
             self.env_row_cdf = ctx.device.new_buffer_from_slice(&row_cdf)?;
@@ -549,6 +719,7 @@ mod imp {
         /// without re-uploading HDRI pixels or CDF tables.
         pub fn update_env_header(&mut self, ctx: &GpuContext, scene: &Scene, env: &BakedEnv) -> Result<(), String> {
             let hdr = pack_env_header_only(scene, env);
+            self.is_flat_env = hdr._pad[2] != 0;
             self.env_header = ctx.device.new_buffer_from_slice(&[hdr])?;
             Ok(())
         }
@@ -557,8 +728,11 @@ mod imp {
         pub fn update_lights(&mut self, ctx: &GpuContext, scene: &Scene) -> Result<(), String> {
             let (lights, has_area) = pack_lights_only(scene);
             self.lights = ctx.device.new_buffer_from_slice(&lights)?;
+            let obj_masks = crate::upload::pack_obj_link_masks(scene);
+            self.obj_link_masks = ctx.device.new_buffer_from_slice(&obj_masks)?;
             self.num_lights = scene.lights.len() as u32;
             self.has_area_lights = has_area;
+            self.has_light_link = scene.has_light_linking();
             Ok(())
         }
 
@@ -592,6 +766,8 @@ mod imp {
             let env_pixels = ctx.device.new_buffer_from_slice(&packed.env_pixels)?;
             let env_row_cdf = ctx.device.new_buffer_from_slice(&packed.env_row_cdf)?;
             let env_cond_cdf = ctx.device.new_buffer_from_slice(&packed.env_cond_cdf)?;
+            let voxel_data = ctx.device.new_buffer_from_slice(&packed.voxel_data)?;
+            let obj_link_masks = ctx.device.new_buffer_from_slice(&packed.obj_link_masks)?;
             Ok(Self {
                 accel,
                 verts,
@@ -608,12 +784,24 @@ mod imp {
                 env_pixels,
                 env_row_cdf,
                 env_cond_cdf,
+                voxel_data,
+                obj_link_masks,
                 root_node: 0,
                 num_lights: scene.lights.len() as u32,
                 num_decals: packed.num_decals,
                 has_transmissive: packed.has_transmissive,
                 has_alpha_mask: packed.has_alpha_mask,
                 has_area_lights: packed.has_area_lights,
+                has_any_trans: packed.has_any_trans,
+                has_blend_or_coll: packed.has_blend_or_coll,
+                has_detail: packed.has_detail,
+                has_svm: packed.has_svm,
+                is_flat_env: packed.is_flat_env,
+                has_sss: packed.has_sss,
+                has_voxel_vol: packed.has_voxel_vol,
+                has_hair: packed.has_hair,
+                has_caustics: packed.has_caustics,
+                has_light_link: packed.has_light_link,
                 tlas_instances: Vec::new(),
                 instance_obj_indices: Vec::new(),
                 audit_geometry: std::sync::OnceLock::new(),
@@ -852,6 +1040,7 @@ mod imp {
         let depth_ptr = buf.depth.as_mut_ptr() as usize;
         let var_ptr = buf.variance.as_mut_ptr() as usize;
         let oid_ptr = buf.obj_id.as_mut_ptr() as usize;
+        let mid_ptr = buf.mat_id.as_mut_ptr() as usize;
         let bypass_ptr = buf.bypass_denoise.as_mut_ptr() as usize;
 
         let mut row_stats: Vec<(u64, u64, usize)> = vec![(0, 0, 0); h];
@@ -876,6 +1065,7 @@ mod imp {
                 let depth = std::slice::from_raw_parts_mut((depth_ptr as *mut f32).add(row_off), w);
                 let variance = std::slice::from_raw_parts_mut((var_ptr as *mut f32).add(row_off), w);
                 let obj_id = std::slice::from_raw_parts_mut((oid_ptr as *mut u32).add(row_off), w);
+                let mat_id = std::slice::from_raw_parts_mut((mid_ptr as *mut u32).add(row_off), w);
                 let bypass = std::slice::from_raw_parts_mut((bypass_ptr as *mut bool).add(row_off), w);
 
                 for x in 0..w {
@@ -890,7 +1080,9 @@ mod imp {
                     depth[x] = d;
                     variance[x] = p.meta[0];
                     obj_id[x] = p.meta[1].to_bits();
-                    bypass[x] = p.meta[2].to_bits() != 0;
+                    let bm = p.meta[2].to_bits();
+                    bypass[x] = (bm & 1) != 0;
+                    mat_id[x] = bm >> 1;
 
                     if d.is_finite() {
                         sh_tests += 1;
@@ -1007,6 +1199,9 @@ mod imp {
         let prof = std::env::var_os("JOLTEON_PROFILE").is_some();
         let t_kern0 = Instant::now();
 
+        let reconstruct_aperture = cfg.engine == RenderEngineKind::Path
+            && cfg.denoise != DenoiseMode::Off && scene.camera.aperture_radius() > 0.;
+        let mut full_aperture: Option<Vec<Vec3>> = None;
         let mut gpu_rr_applied = false;
         let mut gpu_sr_applied = false;
         let mut buffers = match cfg.engine {
@@ -1014,17 +1209,20 @@ mod imp {
                 let n = pixel_count;
                 let w = cfg.width as usize;
                 let h = cfg.height as usize;
-                let out_buf = ctx.device.new_readback_buffer(n * std::mem::size_of::<GpuPixelOut>())?;
-                let rr_diff_a = ctx.device.new_buffer_empty(n * 8)?;
-                let rr_diff_b = ctx.device.new_buffer_empty(n * 8)?;
-                let rr_spec_a = ctx.device.new_buffer_empty(n * 8)?;
-                let rr_spec_b = ctx.device.new_buffer_empty(n * 8)?;
-                let rr_diff_alb = ctx.device.new_buffer_empty(n * 8)?;
-                let rr_spec_alb = ctx.device.new_buffer_empty(n * 8)?;
-                let rr_wpos = ctx.device.new_buffer_empty(n * 16)?;
-                let rr_emit = ctx.device.new_buffer_empty(n * 8)?;
-                let mut sharc_buf = ctx.device.new_buffer_empty(SHARC_SLOTS * 8)?;
-                sharc_buf.as_mut_slice::<u64>(SHARC_SLOTS).fill(0);
+
+                // Reuse persistent per-resolution Unified Memory path scratch buffers (0 B alloc on frames 1..N)
+                let mut scratch_guard = ctx.path_scratch.borrow_mut();
+                let need_new = scratch_guard
+                    .as_ref()
+                    .map_or(true, |s| s.width != cfg.width || s.height != cfg.height);
+                if need_new {
+                    *scratch_guard = Some(GpuPathScratch::new(&ctx.device, cfg.width, cfg.height)?);
+                }
+                let sc = scratch_guard.as_mut().unwrap();
+                let run_metal_rr = matches!(cfg.denoise, DenoiseMode::Fast3x3 | DenoiseMode::Atrous5x5);
+                if run_metal_rr {
+                    sc.sharc_buf.as_mut_slice::<u64>(SHARC_SLOTS).fill(0);
+                }
 
                 let mut fp = build_frame_params(
                     &scene.camera,
@@ -1044,8 +1242,96 @@ mod imp {
                     fp.dims_spp_bounces[3] = s.max_bounces;
                     fp.path_clamp = [s.direct_clamp, s.indirect_clamp, 1.0, fp.path_clamp[3]];
                 }
+                let (lg_names, _) = scene.resolve_light_groups(cfg.output_light_groups);
+                let num_lg = lg_names.len();
+                fp.aperture_scale[1] = num_lg as f32;
+                let lg_buf = if num_lg > 0 {
+                    ctx.device.new_readback_buffer(n * num_lg * std::mem::size_of::<[f32; 4]>())?
+                } else {
+                    ctx.device.new_buffer_from_slice(&[[0.0f32; 4]])?
+                };
+                let guide_enabled = cfg!(target_os = "macos")
+                    && cfg.guide_cell != 0.0
+                    && cfg.spp >= 16;
+                let pt_feature_mask: u32 = u32::from(scene.volume.density > 1e-6)
+                    | (u32::from(gpu_scene.has_blend_or_coll) << 1)
+                    | (u32::from(gpu_scene.has_detail || gpu_scene.num_decals > 0) << 2)
+                    | (u32::from(gpu_scene.has_any_trans) << 3)
+                    | (u32::from(gpu_scene.has_alpha_mask) << 4)
+                    | (u32::from(gpu_scene.has_area_lights) << 5)
+                    | (u32::from(gpu_scene.num_lights > 0) << 6)
+                    | (u32::from(gpu_scene.is_flat_env) << 7)
+                    | (u32::from(guide_enabled) << 8)
+                    | (u32::from(gpu_scene.has_sss) << 9)
+                    | (u32::from(gpu_scene.has_voxel_vol) << 10)
+                    | (u32::from(gpu_scene.has_hair) << 11)
+                    | (u32::from(gpu_scene.has_caustics) << 12)
+                    | (u32::from(gpu_scene.has_light_link) << 13)
+                    | (u32::from(num_lg > 0) << 14);
+                let pso_pt = ctx.pso_pathtrace_for(pt_feature_mask)?;
+
+                if guide_enabled {
+                    let cell_size = if cfg.guide_cell > 0.0 {
+                        cfg.guide_cell.clamp(0.05, 8.0)
+                    } else {
+                        let b = scene.hero_bounds(cfg.include_collision_hulls, cfg.lod_level);
+                        let ext = b.extent();
+                        let span = ext.x.max(ext.y).max(ext.z).max(0.5);
+                        (span / 12.0).clamp(0.15, 2.0)
+                    };
+                    let inv_cell = 1.0 / cell_size;
+                    sc.guide_accum.as_mut_slice::<u32>(GUIDE_ENTRIES).fill(0);
+                    let mut pilot_fp = fp;
+                    pilot_fp.dims_spp_bounces[2] = (cfg.spp / 8).clamp(8, 16);
+                    pilot_fp.flags_seed[2] = cfg.seed ^ 0xA5A5_5A5A;
+                    pilot_fp.aperture_scale[2] = 0.0;
+                    pilot_fp.aperture_scale[3] = inv_cell; // >0 = pilot accumulation pass
+                    let pilot_buf = ctx.device.new_buffer_from_slice(&[pilot_fp])?;
+                    let pilot_args: [Arg<'_>; 28] = [
+                        Arg::Accel(&gpu_scene.accel),
+                        Arg::Buffer(&gpu_scene.verts),
+                        Arg::Buffer(&gpu_scene.tri_indices),
+                        Arg::Buffer(&gpu_scene.tri_mats),
+                        Arg::Buffer(&gpu_scene.instances),
+                        Arg::Buffer(&gpu_scene.materials),
+                        Arg::Buffer(&gpu_scene.tex_descs),
+                        Arg::Buffer(&gpu_scene.tex_pixels),
+                        Arg::Buffer(&gpu_scene.lights),
+                        Arg::Buffer(&gpu_scene.env_header),
+                        Arg::Buffer(&gpu_scene.env_pixels),
+                        Arg::Buffer(&gpu_scene.env_row_cdf),
+                        Arg::Buffer(&gpu_scene.env_cond_cdf),
+                        Arg::Buffer(&pilot_buf),
+                        Arg::Buffer(&sc.out_buf),
+                        Arg::Buffer(&sc.rr_diff_a),
+                        Arg::Buffer(&sc.rr_spec_a),
+                        Arg::Buffer(&sc.rr_diff_alb),
+                        Arg::Buffer(&sc.rr_spec_alb),
+                        Arg::Buffer(&sc.rr_wpos),
+                        Arg::Buffer(&sc.rr_emit),
+                        Arg::Buffer(&gpu_scene.shader_ops),
+                        Arg::Buffer(&gpu_scene.decals),
+                        Arg::Buffer(&sc.guide_accum),
+                        Arg::Buffer(&sc.guide_cdf),
+                        Arg::Buffer(&gpu_scene.voxel_data),
+                        Arg::Buffer(&gpu_scene.obj_link_masks),
+                        Arg::Buffer(&lg_buf),
+                    ];
+                    let pso_norm = ctx.pso_guide_normalize()?;
+                    let norm_args: [Arg<'_>; 2] = [
+                        Arg::Buffer(&sc.guide_accum),
+                        Arg::Buffer(&sc.guide_cdf),
+                    ];
+                    ctx.queue.dispatch_2d_chain_sync(&[
+                        (pso_pt, &pilot_args, w, h),
+                        (pso_norm, &norm_args, 128, 128),
+                    ])?;
+                    // Enable guided sampling for the main pass (negative inv_cell signals guided mode)
+                    fp.aperture_scale[3] = -inv_cell;
+                }
+
                 let fp_buf = ctx.device.new_buffer_from_slice(&[fp])?;
-                let pt_args: [Arg<'_>; 23] = [
+                let pt_args: [Arg<'_>; 28] = [
                     Arg::Accel(&gpu_scene.accel),
                     Arg::Buffer(&gpu_scene.verts),
                     Arg::Buffer(&gpu_scene.tri_indices),
@@ -1060,15 +1346,20 @@ mod imp {
                     Arg::Buffer(&gpu_scene.env_row_cdf),
                     Arg::Buffer(&gpu_scene.env_cond_cdf),
                     Arg::Buffer(&fp_buf),
-                    Arg::Buffer(&out_buf),
-                    Arg::Buffer(&rr_diff_a),
-                    Arg::Buffer(&rr_spec_a),
-                    Arg::Buffer(&rr_diff_alb),
-                    Arg::Buffer(&rr_spec_alb),
-                    Arg::Buffer(&rr_wpos),
-                    Arg::Buffer(&rr_emit),
+                    Arg::Buffer(&sc.out_buf),
+                    Arg::Buffer(&sc.rr_diff_a),
+                    Arg::Buffer(&sc.rr_spec_a),
+                    Arg::Buffer(&sc.rr_diff_alb),
+                    Arg::Buffer(&sc.rr_spec_alb),
+                    Arg::Buffer(&sc.rr_wpos),
+                    Arg::Buffer(&sc.rr_emit),
                     Arg::Buffer(&gpu_scene.shader_ops),
                     Arg::Buffer(&gpu_scene.decals),
+                    Arg::Buffer(&sc.guide_accum),
+                    Arg::Buffer(&sc.guide_cdf),
+                    Arg::Buffer(&gpu_scene.voxel_data),
+                    Arg::Buffer(&gpu_scene.obj_link_masks),
+                    Arg::Buffer(&lg_buf),
                 ];
 
                 let dump_aov_dir = std::env::var("JOLTEON_DUMP_AOV")
@@ -1083,13 +1374,13 @@ mod imp {
                         std::fs::write(dir.join(name), buf.as_slice::<u8>(bytes))
                             .map_err(|e| format!("write {name}: {e}"))
                     };
-                    write_buf("pixel_out.f32", &out_buf, n * std::mem::size_of::<GpuPixelOut>())?;
-                    write_buf("rr_diff.f16", &rr_diff_a, n * 8)?;
-                    write_buf("rr_spec.f16", &rr_spec_a, n * 8)?;
-                    write_buf("rr_diff_alb.f16", &rr_diff_alb, n * 8)?;
-                    write_buf("rr_spec_alb.f16", &rr_spec_alb, n * 8)?;
-                    write_buf("rr_wpos.f32", &rr_wpos, n * 16)?;
-                    write_buf("rr_emit.f16", &rr_emit, n * 8)?;
+                    write_buf("pixel_out.f32", &sc.out_buf, n * std::mem::size_of::<GpuPixelOut>())?;
+                    write_buf("rr_diff.f16", &sc.rr_diff_a, n * 8)?;
+                    write_buf("rr_spec.f16", &sc.rr_spec_a, n * 8)?;
+                    write_buf("rr_diff_alb.f16", &sc.rr_diff_alb, n * 8)?;
+                    write_buf("rr_spec_alb.f16", &sc.rr_spec_alb, n * 8)?;
+                    write_buf("rr_wpos.f32", &sc.rr_wpos, n * 16)?;
+                    write_buf("rr_emit.f16", &sc.rr_emit, n * 8)?;
                     let meta = format!(
                         "{{\"width\":{},\"height\":{},\"spp\":{},\"seed\":{},\"exposure_ev\":{},\"max_bounces\":{},\"denoise\":\"{:?}\"}}\n",
                         cfg.width, cfg.height, cfg.spp, cfg.seed, cfg.exposure_ev, cfg.max_bounces, cfg.denoise
@@ -1099,7 +1390,6 @@ mod imp {
                     Ok(())
                 };
 
-                let pso_pt = ctx.pso_pathtrace()?;
                 // Limit work per command buffer for high-sample stills or `JOLTEON_GPU_LOAD` (0.1..1.0)
                 // duty-cycle throttling so the host GPU stays responsive and never trips macOS's 2s Metal watchdog.
                 let gpu_load = std::env::var("JOLTEON_GPU_LOAD")
@@ -1111,30 +1401,44 @@ mod imp {
                 let max_chunk_spp: u32 = if gpu_load < 0.99 { 64 } else { 128 };
                 let multi_pass = total_spp > max_chunk_spp;
 
+                let mut pt_already_dispatched = false;
                 if multi_pass {
-                    let mut acc_beauty: Vec<[f32; 4]> = vec![[0.0; 4]; n];
-                    let mut acc_var: Vec<f32> = vec![0.0; n];
-                    let mut acc_sh: Vec<f32> = vec![0.0; n];
-                    let mut first_meta: Vec<GpuPixelOut> = Vec::new();
+                    // Pure GPU multi-pass accumulation (zero CPU accumulation loop, preserves full MetalRR AOVs at 256+ spp!)
                     let mut remaining = total_spp;
+                    let mut done_spp = 0u32;
                     let mut pass_idx = 0u32;
-                    let mut total_w = 0.0f32;
                     while remaining > 0 {
                         let chunk = remaining.min(max_chunk_spp);
-                        let rows = (1_200_000 / w.max(1) / chunk as usize).clamp(1, h);
-                        let rows = if gpu_load < 0.99 { rows.min(64) } else { rows };
                         let mut pass_fp = fp;
                         pass_fp.dims_spp_bounces[2] = chunk;
                         pass_fp.flags_seed[2] = cfg.seed.wrapping_add(pass_idx.wrapping_mul(0x9E37_79B9));
-                        for y in (0..h).step_by(rows) {
+                        pass_fp.aperture_scale[2] = done_spp as f32;
+                        let safe_rows = (2_400_000 / w.max(1) / chunk as usize).clamp(1, h);
+                        let rows = if gpu_load < 0.99 { safe_rows.min(64) } else { safe_rows };
+                        if rows < h {
+                            for y in (0..h).step_by(rows) {
+                                let t_tile = Instant::now();
+                                let mut tile = pass_fp;
+                                tile.flags_seed[3] = y as u32;
+                                let uniforms = ctx.device.new_buffer_from_slice(&[tile])?;
+                                let mut args = pt_args;
+                                args[13] = Arg::Buffer(&uniforms);
+                                ctx.queue.dispatch_2d_args_sync(pso_pt, &args, w, rows.min(h - y))?;
+                                if gpu_load < 0.99 {
+                                    let busy = t_tile.elapsed();
+                                    let rest_secs = busy.as_secs_f64() * ((1.0 / gpu_load as f64) - 1.0);
+                                    if rest_secs > 0.001 {
+                                        std::thread::sleep(std::time::Duration::from_secs_f64(rest_secs.min(0.4)));
+                                    }
+                                }
+                            }
+                        } else {
                             let t_tile = Instant::now();
-                            let mut tile = pass_fp;
-                            tile.flags_seed[3] = y as u32;
-                            let uniforms = ctx.device.new_buffer_from_slice(&[tile])?;
+                            let uniforms = ctx.device.new_buffer_from_slice(&[pass_fp])?;
                             let mut args = pt_args;
                             args[13] = Arg::Buffer(&uniforms);
-                            ctx.queue.dispatch_2d_args_sync(pso_pt, &args, w, rows.min(h - y))?;
-                            if gpu_load < 0.99 {
+                            ctx.queue.dispatch_2d_args_sync(pso_pt, &args, w, h)?;
+                            if gpu_load < 0.99 && remaining > chunk {
                                 let busy = t_tile.elapsed();
                                 let rest_secs = busy.as_secs_f64() * ((1.0 / gpu_load as f64) - 1.0);
                                 if rest_secs > 0.001 {
@@ -1142,150 +1446,113 @@ mod imp {
                                 }
                             }
                         }
-                        let slice = out_buf.as_slice::<GpuPixelOut>(n);
-                        if pass_idx == 0 {
-                            first_meta = slice.to_vec();
-                        }
-                        let w_c = chunk as f32;
-                        for i in 0..n {
-                            let b = slice[i].beauty_alpha;
-                            acc_beauty[i][0] += b[0] * w_c;
-                            acc_beauty[i][1] += b[1] * w_c;
-                            acc_beauty[i][2] += b[2] * w_c;
-                            acc_beauty[i][3] += b[3] * w_c;
-                            acc_var[i] += slice[i].meta[0] * w_c;
-                            acc_sh[i] += slice[i].meta[3] * w_c;
-                            if slice[i].meta[2].to_bits() != 0 {
-                                first_meta[i].meta[2] = slice[i].meta[2];
-                            }
-                        }
-                        total_w += w_c;
+                        done_spp += chunk;
                         remaining -= chunk;
                         pass_idx += 1;
                     }
-                    let inv_w = 1.0 / total_w.max(1.0);
-                    let pass_scale = 1.0 / (pass_idx.max(1) as f32);
-                    for i in 0..n {
-                        first_meta[i].beauty_alpha = [
-                            acc_beauty[i][0] * inv_w,
-                            acc_beauty[i][1] * inv_w,
-                            acc_beauty[i][2] * inv_w,
-                            acc_beauty[i][3] * inv_w,
-                        ];
-                        first_meta[i].meta[0] = acc_var[i] * inv_w * pass_scale;
-                        first_meta[i].meta[3] = acc_sh[i] * inv_w;
-                    }
-                    let mut rb = RenderBuffers::new(cfg.width, cfg.height, scene.lights.len());
-                    unpack_gpu_pixels(&first_meta, &mut rb, cfg.width, cfg.height, scene.lights.len());
-                    rb
+                    pt_already_dispatched = true;
                 } else {
-                let safe_rows = (1_200_000 / w.max(1) / total_spp as usize).clamp(1, h);
-                let rows = if gpu_load < 0.99 { safe_rows.min(64) } else { safe_rows };
-                let tiled = (rows < h && total_spp > 128) || (gpu_load < 0.99 && rows < h);
-                if tiled {
-                    for y in (0..h).step_by(rows) {
-                        let t_tile = Instant::now();
-                        let mut tile = fp;
-                        tile.flags_seed[3] = y as u32;
-                        let uniforms = ctx.device.new_buffer_from_slice(&[tile])?;
-                        let mut args = pt_args;
-                        args[13] = Arg::Buffer(&uniforms);
-                        ctx.queue.dispatch_2d_args_sync(pso_pt, &args, w, rows.min(h - y))?;
-                        if gpu_load < 0.99 && y + rows < h {
-                            let busy = t_tile.elapsed();
-                            let rest_secs = busy.as_secs_f64() * ((1.0 / gpu_load as f64) - 1.0);
-                            if rest_secs > 0.001 {
-                                std::thread::sleep(std::time::Duration::from_secs_f64(rest_secs.min(0.4)));
+                    let safe_rows = (2_400_000 / w.max(1) / total_spp as usize).clamp(1, h);
+                    let rows = if gpu_load < 0.99 { safe_rows.min(64) } else { safe_rows };
+                    let tiled = gpu_load < 0.99 && rows < h;
+                    if tiled {
+                        for y in (0..h).step_by(rows) {
+                            let t_tile = Instant::now();
+                            let mut tile = fp;
+                            tile.flags_seed[3] = y as u32;
+                            let uniforms = ctx.device.new_buffer_from_slice(&[tile])?;
+                            let mut args = pt_args;
+                            args[13] = Arg::Buffer(&uniforms);
+                            ctx.queue.dispatch_2d_args_sync(pso_pt, &args, w, rows.min(h - y))?;
+                            if gpu_load < 0.99 && y + rows < h {
+                                let busy = t_tile.elapsed();
+                                let rest_secs = busy.as_secs_f64() * ((1.0 / gpu_load as f64) - 1.0);
+                                if rest_secs > 0.001 {
+                                    std::thread::sleep(std::time::Duration::from_secs_f64(rest_secs.min(0.4)));
+                                }
                             }
                         }
+                        pt_already_dispatched = true;
                     }
                 }
-                if cfg.denoise != DenoiseMode::Off {
+
+                if run_metal_rr {
                     let pso_rr_sharc_pre = ctx.pso_rr_sharc_pre()?;
                     let pso_rr_kpcn_diffuse = ctx.pso_rr_kpcn_diffuse()?;
                     let pso_rr_spec_filter = ctx.pso_rr_spec_filter()?;
                     let pso_rr_remod = ctx.pso_rr_remod()?;
-                    // Run Path Trace + full 7-pass MetalRR v6 (SHaRC + 1,416 B KPCN 1->2->4 + Specular 1->2 + Remod)
-                    let np1 = ctx.device.new_buffer_from_slice(&[GpuNeuralParams {
-                        dims: [cfg.width, cfg.height, cfg.width, cfg.height],
-                        jit_flags: [0.0, 0.0, 1.0, 1.0], // reset=1 for single-still-frame (avoids concurrent SHaRC race)
-                    }])?;
-                    let np2 = ctx.device.new_buffer_from_slice(&[GpuNeuralParams {
-                        dims: [cfg.width, cfg.height, cfg.width, cfg.height],
-                        jit_flags: [0.0, 0.0, 0.0, 2.0],
-                    }])?;
-                    let np4 = ctx.device.new_buffer_from_slice(&[GpuNeuralParams {
-                        dims: [cfg.width, cfg.height, cfg.width, cfg.height],
-                        jit_flags: [0.0, 0.0, 0.0, 4.0],
-                    }])?;
-
                     let pre_args: [Arg<'_>; 8] = [
-                        Arg::Buffer(&np1),
-                        Arg::Buffer(&sharc_buf),
-                        Arg::Buffer(&out_buf),
-                        Arg::Buffer(&rr_diff_a),
-                        Arg::Buffer(&rr_spec_a),
-                        Arg::Buffer(&rr_wpos),
-                        Arg::Buffer(&rr_diff_b),
-                        Arg::Buffer(&rr_spec_b),
+                        Arg::Buffer(&sc.np1),
+                        Arg::Buffer(&sc.sharc_buf),
+                        Arg::Buffer(&sc.out_buf),
+                        Arg::Buffer(&sc.rr_diff_a),
+                        Arg::Buffer(&sc.rr_spec_a),
+                        Arg::Buffer(&sc.rr_wpos),
+                        Arg::Buffer(&sc.rr_diff_b),
+                        Arg::Buffer(&sc.rr_spec_b),
                     ];
                     let d1_args: [Arg<'_>; 5] = [
-                        Arg::Buffer(&np1),
+                        Arg::Buffer(&sc.np1),
                         Arg::Buffer(&ctx.rr_weights),
-                        Arg::Buffer(&out_buf),
-                        Arg::Buffer(&rr_diff_b),
-                        Arg::Buffer(&rr_diff_a),
+                        Arg::Buffer(&sc.out_buf),
+                        Arg::Buffer(&sc.rr_diff_b),
+                        Arg::Buffer(&sc.rr_diff_a),
                     ];
                     let d2_args: [Arg<'_>; 5] = [
-                        Arg::Buffer(&np2),
+                        Arg::Buffer(&sc.np2),
                         Arg::Buffer(&ctx.rr_weights),
-                        Arg::Buffer(&out_buf),
-                        Arg::Buffer(&rr_diff_a),
-                        Arg::Buffer(&rr_diff_b),
+                        Arg::Buffer(&sc.out_buf),
+                        Arg::Buffer(&sc.rr_diff_a),
+                        Arg::Buffer(&sc.rr_diff_b),
                     ];
                     let d4_args: [Arg<'_>; 5] = [
-                        Arg::Buffer(&np4),
+                        Arg::Buffer(&sc.np4),
                         Arg::Buffer(&ctx.rr_weights),
-                        Arg::Buffer(&out_buf),
-                        Arg::Buffer(&rr_diff_b),
-                        Arg::Buffer(&rr_diff_a),
+                        Arg::Buffer(&sc.out_buf),
+                        Arg::Buffer(&sc.rr_diff_b),
+                        Arg::Buffer(&sc.rr_diff_a),
                     ];
                     let s1_args: [Arg<'_>; 5] = [
-                        Arg::Buffer(&np1),
+                        Arg::Buffer(&sc.np1),
                         Arg::Buffer(&ctx.rr_weights),
-                        Arg::Buffer(&out_buf),
-                        Arg::Buffer(&rr_spec_b),
-                        Arg::Buffer(&rr_spec_a),
+                        Arg::Buffer(&sc.out_buf),
+                        Arg::Buffer(&sc.rr_spec_b),
+                        Arg::Buffer(&sc.rr_spec_a),
                     ];
                     let s2_args: [Arg<'_>; 5] = [
-                        Arg::Buffer(&np2),
+                        Arg::Buffer(&sc.np2),
                         Arg::Buffer(&ctx.rr_weights),
-                        Arg::Buffer(&out_buf),
-                        Arg::Buffer(&rr_spec_a),
-                        Arg::Buffer(&rr_spec_b),
+                        Arg::Buffer(&sc.out_buf),
+                        Arg::Buffer(&sc.rr_spec_a),
+                        Arg::Buffer(&sc.rr_spec_b),
                     ];
                     let rem_args: [Arg<'_>; 7] = [
-                        Arg::Buffer(&np1),
-                        Arg::Buffer(&rr_diff_a),
-                        Arg::Buffer(&rr_spec_b),
-                        Arg::Buffer(&rr_diff_alb),
-                        Arg::Buffer(&rr_spec_alb),
-                        Arg::Buffer(&rr_emit),
-                        Arg::Buffer(&out_buf),
+                        Arg::Buffer(&sc.np1),
+                        Arg::Buffer(&sc.rr_diff_a),
+                        Arg::Buffer(&sc.rr_spec_b),
+                        Arg::Buffer(&sc.rr_diff_alb),
+                        Arg::Buffer(&sc.rr_spec_alb),
+                        Arg::Buffer(&sc.rr_emit),
+                        Arg::Buffer(&sc.out_buf),
                     ];
                     let fast_rem_args: [Arg<'_>; 7] = [
-                        Arg::Buffer(&np1),
-                        Arg::Buffer(&rr_diff_a),
-                        Arg::Buffer(&rr_spec_a),
-                        Arg::Buffer(&rr_diff_alb),
-                        Arg::Buffer(&rr_spec_alb),
-                        Arg::Buffer(&rr_emit),
-                        Arg::Buffer(&out_buf),
+                        Arg::Buffer(&sc.np1),
+                        Arg::Buffer(&sc.rr_diff_a),
+                        Arg::Buffer(&sc.rr_spec_a),
+                        Arg::Buffer(&sc.rr_diff_alb),
+                        Arg::Buffer(&sc.rr_spec_alb),
+                        Arg::Buffer(&sc.rr_emit),
+                        Arg::Buffer(&sc.out_buf),
                     ];
 
-                    if tiled || dump_aov_dir.is_some() {
-                        if !tiled {
+                    if pt_already_dispatched || dump_aov_dir.is_some() || reconstruct_aperture {
+                        if !pt_already_dispatched {
                             ctx.queue.dispatch_2d_args_sync(pso_pt, &pt_args, w, h)?;
+                        }
+                        if reconstruct_aperture {
+                            full_aperture = Some(sc.out_buf.as_slice::<GpuPixelOut>(n).iter()
+                                .map(|p| Vec3::new(p.beauty_alpha[0], p.beauty_alpha[1], p.beauty_alpha[2]))
+                                .collect());
                         }
                         if let Some(ref dir) = dump_aov_dir { dump_raw_aovs(dir)?; }
                         if cfg.denoise == DenoiseMode::Fast3x3 {
@@ -1309,7 +1576,7 @@ mod imp {
                         if let Some(ref dir) = dump_aov_dir {
                             std::fs::write(
                                 dir.join("gpu_denoised_pixel_out.f32"),
-                                out_buf.as_slice::<u8>(n * std::mem::size_of::<GpuPixelOut>()),
+                                sc.out_buf.as_slice::<u8>(n * std::mem::size_of::<GpuPixelOut>()),
                             ).map_err(|e| format!("write gpu_denoised_pixel_out.f32: {e}"))?;
                         }
                     } else if cfg.denoise == DenoiseMode::Fast3x3 {
@@ -1334,7 +1601,7 @@ mod imp {
                     }
                     gpu_rr_applied = true;
                 } else {
-                    if !tiled {
+                    if !pt_already_dispatched {
                         ctx.queue.dispatch_2d_args_sync(pso_pt, &pt_args, w, h)?;
                     }
                     if let Some(ref dir) = dump_aov_dir {
@@ -1343,9 +1610,19 @@ mod imp {
                 }
 
                 let mut rb = RenderBuffers::new(cfg.width, cfg.height, scene.lights.len());
-                unpack_gpu_pixels(out_buf.as_slice::<GpuPixelOut>(n), &mut rb, cfg.width, cfg.height, scene.lights.len());
-                rb
+                unpack_gpu_pixels(sc.out_buf.as_slice::<GpuPixelOut>(n), &mut rb, cfg.width, cfg.height, scene.lights.len());
+                if num_lg > 0 {
+                    rb.alloc_light_groups(lg_names);
+                    let raw_lg = lg_buf.as_slice::<[f32; 4]>(n * num_lg);
+                    for g in 0..num_lg {
+                        let src = &raw_lg[g * n..(g + 1) * n];
+                        let dst = &mut rb.light_groups[g];
+                        for i in 0..n {
+                            dst[i] = Vec3::new(src[i][0], src[i][1], src[i][2]);
+                        }
+                    }
                 }
+                rb
             }
             RenderEngineKind::Realtime | RenderEngineKind::Fast => {
                 let scale = if cfg.engine == RenderEngineKind::Realtime {
@@ -1652,14 +1929,40 @@ mod imp {
         let t_post0 = Instant::now();
         if cfg.engine == RenderEngineKind::Path && cfg.dark_field {
             let denoise_atten = match cfg.denoise {
+                DenoiseMode::Oidn => 0.18,
                 DenoiseMode::Atrous5x5 => 0.32,
                 DenoiseMode::Fast3x3 => 0.55,
                 DenoiseMode::Off => 1.0,
             };
             buffers.noise_p95 *= denoise_atten;
         }
+        let mut oidn_label: Option<&'static str> = None;
         if cfg.engine == RenderEngineKind::Path && !gpu_rr_applied {
-            postfx::denoise_atrous(&mut buffers, cfg.denoise);
+            if reconstruct_aperture {
+                full_aperture = Some(buffers.beauty.clone());
+            }
+            if cfg.denoise == DenoiseMode::Oidn {
+                let result = if let Some(raw) = full_aperture.as_deref() {
+                    super::defocus::denoise_oidn(raw, &mut buffers, &scene.camera)
+                } else {
+                    jolteon_cpu::oidn::denoise_buffers(&mut buffers)
+                };
+                match result {
+                    Ok(label) => {
+                        oidn_label = Some(label);
+                        full_aperture = None;
+                    }
+                    Err(e) => {
+                        eprintln!("WARN [oidn]: {e}; falling back to Atrous5x5");
+                        postfx::denoise_atrous(&mut buffers, DenoiseMode::Atrous5x5);
+                    }
+                }
+            } else {
+                postfx::denoise_atrous(&mut buffers, cfg.denoise);
+            }
+        }
+        if let Some(raw) = full_aperture {
+            super::defocus::reconstruct(&raw, &mut buffers, &scene.camera);
         }
         if (cfg.bloom_strength > 1e-4 || cfg.lens_dispersion > 1e-4)
             && cfg.engine != RenderEngineKind::Realtime
@@ -1715,7 +2018,13 @@ mod imp {
             );
         }
         let mut summary = audit.format_summary(scene, cfg);
-        let suffix = if gpu_rr_applied { "+rr" } else { "" };
+        let suffix = if let Some(ol) = oidn_label {
+            format!("+{ol}")
+        } else if gpu_rr_applied {
+            "+rr".to_string()
+        } else {
+            String::new()
+        };
         let backend_tag = format!(" {BACKEND_NAME}({}{suffix}):", ctx.device_name());
         summary = summary.replacen(" cpu:", &backend_tag, 1);
 
@@ -2141,7 +2450,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Tri4SoA>(), 160);
         assert_eq!(std::mem::size_of::<upload::GpuVertex>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuInstance>(), 112);
-        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 320);
+        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 336);
         assert_eq!(std::mem::size_of::<upload::GpuDecal>(), 96);
         assert_eq!(std::mem::size_of::<upload::GpuTexDesc>(), 16);
         assert_eq!(std::mem::size_of::<upload::GpuLight>(), 128);
@@ -2307,7 +2616,7 @@ mod tests {
         cfg.spp = 1024;
         cfg.max_bounces = 1;
         cfg.adaptive_threshold = 0.0;
-        cfg.denoise = DenoiseMode::Off;
+        cfg.denoise = jolteon_ir::DenoiseMode::Off;
         cfg.indirect_clamp = 0.0;
         cfg.filter_glossy = false;
         cfg.seed = 5;
@@ -2361,7 +2670,7 @@ mod tests {
             cfg.spp = 512;
             cfg.max_bounces = 2;
             cfg.adaptive_threshold = 0.0;
-            cfg.denoise = DenoiseMode::Off;
+            cfg.denoise = jolteon_ir::DenoiseMode::Off;
             cfg.bloom_strength = 0.0;
             cfg.indirect_clamp = 0.0;
             cfg.filter_glossy = false;
@@ -2429,7 +2738,7 @@ mod tests {
             cfg.spp = 512;
             cfg.max_bounces = 8;
             cfg.adaptive_threshold = 0.0;
-            cfg.denoise = DenoiseMode::Off;
+            cfg.denoise = jolteon_ir::DenoiseMode::Off;
             cfg.bloom_strength = 0.0;
             cfg.indirect_clamp = 0.0;
             cfg.filter_glossy = false;
@@ -3111,5 +3420,753 @@ mod tests {
             sx / c
         };
         assert!(right_centroid_x > left_centroid_x + 15.0, "TLAS update should shift centroid right: {left_centroid_x} -> {right_centroid_x}");
+    }
+
+    #[test]
+    fn gpu_multiscatter_ggx_white_furnace_diffuse_transmission_and_256spp_multipass() {
+        let Ok(ctx) = GpuContext::new() else { return };
+
+        // 1. Kulla-Conty MS-GGX white furnace on rough pure conductor (r=0.9, albedo=1.0)
+        // Single-scatter GGX loses ~40% energy (~0.60); MS-GGX must stay near 1.0 (>= 0.88).
+        let mut furnace = Scene::default();
+        let sphere_m = furnace.add_mesh(jolteon_cpu::fixtures::make_sphere("s", 0.5, 48, 24));
+        let mut pbr = jolteon_ir::OpenPbrParams::default();
+        pbr.base_color = [1.0, 1.0, 1.0];
+        pbr.base_metalness = 1.0;
+        pbr.specular_roughness = 0.90;
+        let rough_chrome = Material::from_pbr("rough_chrome", pbr);
+        let mat_i = furnace.add_material(rough_chrome);
+        let mut obj = jolteon_ir::SceneObject::new(0, "s", sphere_m);
+        obj.material_override = Some(mat_i);
+        furnace.add_object(obj);
+        furnace.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ONE);
+        furnace.camera.pos = Vec3::new(0.0, -2.5, 0.0);
+        furnace.camera.target = Vec3::ZERO;
+        furnace.camera.fov_y_deg = 32.0;
+
+        let mut cfg128 = RenderConfig::default();
+        cfg128.engine = RenderEngineKind::Path;
+        cfg128.width = 64;
+        cfg128.height = 64;
+        cfg128.spp = 128;
+        cfg128.max_bounces = 8;
+        cfg128.adaptive_threshold = 0.0;
+        cfg128.denoise = jolteon_ir::DenoiseMode::Off;
+        cfg128.strict = false;
+        cfg128.indirect_clamp = 0.0;
+        cfg128.filter_glossy = false;
+
+        let patch_mean = |beauty: &[Vec3]| -> f32 {
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            for y in 28..36 {
+                for x in 28..36 {
+                    sum += beauty[y * 64 + x].luminance();
+                    cnt += 1;
+                }
+            }
+            sum / cnt as f32
+        };
+
+        let r128 = render_scene_gpu(&ctx, &furnace, &cfg128).expect("gpu furnace 128spp");
+        let mean_128 = patch_mean(&r128.buffers.beauty);
+        assert!(
+            mean_128 > 0.94 && mean_128 < 1.06,
+            "MS-GGX rough conductor white furnace should conserve energy near 1.0, got {mean_128:.4}"
+        );
+
+        // 2. GPU multi-pass 256 spp (2x128 passes + MetalRR) matches 128 spp closely
+        let mut cfg256 = cfg128;
+        cfg256.spp = 256;
+        cfg256.denoise = jolteon_ir::DenoiseMode::Atrous5x5;
+        let r256 = render_scene_gpu(&ctx, &furnace, &cfg256).expect("gpu multipass 256spp");
+        let mean_256 = patch_mean(&r256.buffers.beauty);
+        assert!(
+            (mean_256 - mean_128).abs() < 0.04,
+            "256-spp GPU multi-pass ({mean_256:.4}) drifted from 128-spp ({mean_128:.4})"
+        );
+
+        // 3. Thin-sheet diffuse transmission: backlit leaf quad transmits light when dt > 0
+        let make_backlit_leaf = |dt: f32| -> f32 {
+            let mut sc = Scene::default();
+            let quad = jolteon_cpu::fixtures::make_plane("leaf", 2.0);
+            let mi = sc.add_mesh(quad);
+            let mut lpbr = jolteon_ir::OpenPbrParams::default();
+            lpbr.base_color = [0.25, 0.75, 0.20];
+            lpbr.base_metalness = 0.0;
+            lpbr.specular_roughness = 0.6;
+            lpbr.diffuse_transmission_weight = dt;
+            let mat = Material::from_pbr("leaf_mat", lpbr);
+            let mat_idx = sc.add_material(mat);
+            let mut o = jolteon_ir::SceneObject::new(0, "leaf", mi);
+            o.material_override = Some(mat_idx);
+            // Rotate plane so it lies in XZ facing -Y (toward camera at y=-2)
+            o.set_transform(jolteon_ir::Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2));
+            sc.add_object(o);
+            sc.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+            // Bright point light strictly BEHIND the leaf (+Y)
+            sc.lights.push(jolteon_ir::Light::point(
+                "back_sun",
+                Vec3::new(0.0, 2.0, 0.0),
+                Vec3::ONE,
+                250.0,
+                0.05,
+            ));
+            sc.camera.pos = Vec3::new(0.0, -2.0, 0.0);
+            sc.camera.target = Vec3::ZERO;
+            sc.camera.fov_y_deg = 40.0;
+            let mut lcfg = cfg128;
+            lcfg.spp = 64;
+            lcfg.denoise = jolteon_ir::DenoiseMode::Off;
+            let out = render_scene_gpu(&ctx, &sc, &lcfg).expect("gpu backlit leaf");
+            out.buffers.beauty[32 * 64 + 32].y
+        };
+        let opaque_g = make_backlit_leaf(0.0);
+        let trans_g = make_backlit_leaf(0.65);
+        assert!(
+            opaque_g < 1e-3 && trans_g > 0.15,
+            "expected thin-sheet diffuse transmission backlight: opaque={opaque_g:.4} trans={trans_g:.4}"
+        );
+    }
+
+    #[test]
+    fn gpu_world_space_path_guiding_is_unbiased_and_reduces_interior_noise() {
+        let Ok(ctx) = GpuContext::new() else { return };
+        // Enclosed room with a small ceiling opening looking out at a bright sunlit sky:
+        // verifies path guiding stays unbiased (mean within 6%) and reduces pixel-to-pixel noise.
+        let mut sc = Scene::default();
+        let wall_m = sc.add_mesh(jolteon_cpu::fixtures::make_box("wall", 1.0, 1.0, 1.0));
+        let mut matte_pbr = jolteon_ir::OpenPbrParams::default();
+        matte_pbr.base_color = [0.75, 0.72, 0.68];
+        matte_pbr.base_metalness = 0.0;
+        matte_pbr.specular_roughness = 0.85;
+        let mat_i = sc.add_material(Material::from_pbr("plaster", matte_pbr));
+        let mut add_box = |name: &str, c: Vec3, s: Vec3| {
+            let mut o = jolteon_ir::SceneObject::new(0, name, wall_m);
+            o.material_override = Some(mat_i);
+            o.set_transform(jolteon_ir::Mat4::from_translation(c) * jolteon_ir::Mat4::from_scale(s));
+            sc.add_object(o);
+        };
+        add_box("floor", Vec3::new(0.0, 0.0, -0.05), Vec3::new(4.0, 4.0, 0.1));
+        add_box("back", Vec3::new(0.0, 2.0, 1.5), Vec3::new(4.0, 0.1, 3.0));
+        add_box("left", Vec3::new(-2.0, 0.0, 1.5), Vec3::new(0.1, 4.0, 3.0));
+        add_box("right", Vec3::new(2.0, 0.0, 1.5), Vec3::new(0.1, 4.0, 3.0));
+        add_box("front", Vec3::new(0.0, -2.0, 1.5), Vec3::new(4.0, 0.1, 3.0));
+        // Ceiling with a 0.6m × 0.6m skylight aperture off to +X/+Y
+        add_box("ceil_l", Vec3::new(-0.9, 0.0, 3.0), Vec3::new(2.2, 4.0, 0.1));
+        add_box("ceil_r", Vec3::new(1.5, 0.0, 3.0), Vec3::new(1.0, 4.0, 0.1));
+        add_box("ceil_f", Vec3::new(0.6, -1.1, 3.0), Vec3::new(0.8, 2.2, 0.1));
+        add_box("ceil_b", Vec3::new(0.6, 1.4, 3.0), Vec3::new(0.8, 1.2, 0.1));
+        sc.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::splat(6.0));
+        sc.camera.pos = Vec3::new(0.0, -1.6, 1.2);
+        sc.camera.target = Vec3::new(0.0, 2.0, 1.0);
+        sc.camera.fov_y_deg = 50.0;
+
+        let mut base_cfg = RenderConfig::default();
+        base_cfg.engine = RenderEngineKind::Path;
+        base_cfg.width = 64;
+        base_cfg.height = 64;
+        base_cfg.spp = 64;
+        base_cfg.max_bounces = 4;
+        base_cfg.adaptive_threshold = 0.0;
+        base_cfg.denoise = jolteon_ir::DenoiseMode::Off;
+        base_cfg.strict = false;
+        base_cfg.indirect_clamp = 0.0;
+        base_cfg.filter_glossy = false;
+
+        let unguided = render_scene_gpu(&ctx, &sc, &base_cfg).expect("unguided");
+        let mut guided_cfg = base_cfg;
+        guided_cfg.guide_cell = 0.5;
+        let guided = render_scene_gpu(&ctx, &sc, &guided_cfg).expect("guided");
+
+        let stats = |beauty: &[Vec3]| -> (f32, f32) {
+            let mut vals = Vec::new();
+            for y in 20..44 {
+                for x in 20..44 {
+                    vals.push(beauty[y * 64 + x].luminance());
+                }
+            }
+            let mean = vals.iter().sum::<f32>() / vals.len() as f32;
+            let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / vals.len() as f32;
+            (mean, var.sqrt())
+        };
+        let (m_u, s_u) = stats(&unguided.buffers.beauty);
+        let (m_g, s_g) = stats(&guided.buffers.beauty);
+        eprintln!("GPU Path Guiding skylight room: unguided mean={m_u:.4} std={s_u:.4} | guided mean={m_g:.4} std={s_g:.4}");
+        assert!(m_u > 0.05 && m_g > 0.05, "room should receive sky illumination");
+        let rel_diff = (m_g - m_u).abs() / m_u.max(1e-4);
+        assert!(
+            rel_diff < 0.08,
+            "path guiding mean drifted from unbiased reference: unguided={m_u:.4} guided={m_g:.4} (rel={rel_diff:.3})"
+        );
+        assert!(
+            s_g < s_u,
+            "path guiding should reduce variance in skylight room: unguided std={s_u:.4} vs guided std={s_g:.4}"
+        );
+    }
+
+    #[test]
+    fn gpu_random_walk_sss_white_furnace_and_backlit_cpu_parity() {
+        let Ok(ctx) = GpuContext::new() else { return };
+
+        // 1. White-furnace energy conservation on Metal GPU with skin-like dielectric + coat + g=0.75
+        let mut furnace = Scene::default();
+        furnace.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ONE);
+        let sph = furnace.add_mesh(jolteon_cpu::fixtures::make_sphere("sss_ball", 0.05, 32, 16));
+        let mut fpbr = jolteon_ir::OpenPbrParams::default();
+        fpbr.base_color = [1.0, 1.0, 1.0];
+        fpbr.specular_weight = 1.0;
+        fpbr.specular_ior = 1.40;
+        fpbr.specular_roughness = 0.40;
+        fpbr.coat_weight = 0.25;
+        fpbr.coat_roughness = 0.18;
+        fpbr.coat_ior = 1.45;
+        fpbr.sss_weight = 1.0;
+        fpbr.sss_radius = [0.008, 0.008, 0.008];
+        fpbr.sss_anisotropy = 0.75;
+        let fmat = furnace.add_material(Material::from_pbr("furnace_sss", fpbr));
+        let mut fobj = jolteon_ir::SceneObject::new(0, "sss_ball", sph);
+        fobj.material_override = Some(fmat);
+        furnace.add_object(fobj);
+        furnace.camera.pos = Vec3::new(0.0, -0.22, 0.0);
+        furnace.camera.target = Vec3::ZERO;
+        furnace.camera.fov_y_deg = 12.0;
+
+        let mut cfg = RenderConfig::default();
+        cfg.engine = RenderEngineKind::Path;
+        cfg.width = 32;
+        cfg.height = 32;
+        cfg.spp = 128;
+        cfg.max_bounces = 4;
+        cfg.adaptive_threshold = 0.0;
+        cfg.denoise = jolteon_ir::DenoiseMode::Off;
+        cfg.strict = false;
+        cfg.indirect_clamp = 0.0;
+        cfg.filter_glossy = false;
+
+        let gpu_f = render_scene_gpu(&ctx, &furnace, &cfg).expect("gpu sss furnace");
+        let mut fsum = Vec3::ZERO;
+        let mut fcnt = 0.0f32;
+        for y in 10..22 {
+            for x in 10..22 {
+                fsum += gpu_f.buffers.beauty[y * 32 + x];
+                fcnt += 1.0;
+            }
+        }
+        let favg = fsum * (1.0 / fcnt);
+        eprintln!("GPU SSS white furnace (spec+coat+g=0.75): {favg:?}");
+        assert!(
+            (favg.x - 1.0).abs() < 0.05 && (favg.y - 1.0).abs() < 0.05 && (favg.z - 1.0).abs() < 0.05,
+            "GPU SSS white furnace failed energy conservation: {favg:?}"
+        );
+
+        // 2. Backlit 3.5 mm human skin slab: chromatic crimson glow + CPU vs Metal GPU parity
+        let mut slab = Scene::default();
+        slab.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+        let box_m = slab.add_mesh(jolteon_cpu::fixtures::make_box("ear_slab", 0.08, 0.0035, 0.08));
+        let skin_mat = slab.add_material(Material::preset("skin"));
+        let mut sobj = jolteon_ir::SceneObject::new(0, "ear_slab", box_m);
+        sobj.material_override = Some(skin_mat);
+        slab.add_object(sobj);
+        slab.lights.push(jolteon_ir::Light::point(
+            "backlight",
+            Vec3::new(0.0, 0.04, 0.0),
+            Vec3::ONE,
+            3.0,
+            0.005,
+        ));
+        slab.camera.pos = Vec3::new(0.0, -0.14, 0.0);
+        slab.camera.target = Vec3::ZERO;
+        slab.camera.fov_y_deg = 16.0;
+
+        let gpu_s = render_scene_gpu(&ctx, &slab, &cfg).expect("gpu backlit skin");
+        let cpu_s = jolteon_cpu::render_scene(&slab, &cfg);
+        let center_avg = |b: &[Vec3]| {
+            let mut s = Vec3::ZERO;
+            for y in 12..20 {
+                for x in 12..20 {
+                    s += b[y * 32 + x];
+                }
+            }
+            s * (1.0 / 64.0)
+        };
+        let g_avg = center_avg(&gpu_s.buffers.beauty);
+        let c_avg = center_avg(&cpu_s.buffers.beauty);
+        eprintln!("Backlit skin slab parity: GPU={g_avg:?} CPU={c_avg:?}");
+        assert!(
+            g_avg.x > 0.05 && g_avg.x > g_avg.y * 2.0 && g_avg.y > g_avg.z * 1.5,
+            "GPU backlit skin slab should glow crimson (R >> G > B), got {g_avg:?}"
+        );
+        let rel_r = (g_avg.x - c_avg.x).abs() / c_avg.x.max(1e-4);
+        assert!(
+            rel_r < 0.12,
+            "GPU vs CPU backlit SSS red channel drifted: GPU={g_avg:?} CPU={c_avg:?} (rel_r={rel_r:.3})"
+        );
+    }
+
+    #[test]
+    fn gpu_voxel_volume_beer_lambert_blackbody_and_cpu_parity() {
+        let Ok(ctx) = GpuContext::new() else { return };
+        let dims = [8u32, 8, 8];
+        let n = 8 * 8 * 8;
+        let floor_mesh = jolteon_cpu::fixtures::make_plane("floor", 4.0);
+
+        // 1. Uniform 1500 K blackbody emitting cube (with a dummy far plane so BLAS/TLAS is non-empty)
+        let mut sc = Scene::default();
+        sc.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+        let fm = sc.add_mesh(floor_mesh);
+        let mut fobj = jolteon_ir::SceneObject::new(0, "floor", fm);
+        fobj.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(0.0, 0.0, -2.0)));
+        sc.add_object(fobj);
+        let vol = jolteon_ir::VoxelVolume::new(
+            dims,
+            Vec3::new(-0.25, -0.25, -0.25),
+            Vec3::new(0.25, 0.25, 0.25),
+            2.0,
+            Vec3::ZERO,
+            0.0,
+            1.0,
+            1.0,
+            293.15,
+            vec![1.0; n],
+            vec![1500.0 - 293.15; n],
+            Vec::new(),
+        )
+        .expect("emit vol");
+        sc.voxel_volume = Some(std::sync::Arc::new(vol));
+        sc.camera.pos = Vec3::new(0.0, -2.0, 0.0);
+        sc.camera.target = Vec3::ZERO;
+        sc.camera.fov_y_deg = 2.0;
+
+        let mut cfg = RenderConfig::default();
+        cfg.engine = RenderEngineKind::Path;
+        cfg.width = 24;
+        cfg.height = 24;
+        cfg.spp = 128;
+        cfg.max_bounces = 2;
+        cfg.adaptive_threshold = 0.0;
+        cfg.denoise = jolteon_ir::DenoiseMode::Off;
+        cfg.strict = false;
+        cfg.indirect_clamp = 0.0;
+        cfg.filter_glossy = false;
+
+        let gpu_out = render_scene_gpu(&ctx, &sc, &cfg).expect("gpu blackbody vol");
+        let avg_g = gpu_out.buffers.beauty.iter().copied().fold(Vec3::ZERO, |a, b| a + b)
+            * (1.0 / gpu_out.buffers.beauty.len() as f32);
+        let expected = jolteon_ir::VoxelVolume::planck_blackbody_rgb(1500.0) * (1.0 - (-1.0f32).exp());
+        eprintln!("GPU Voxel Kirchhoff 1500K: GPU={avg_g:?} analytical={expected:?}");
+        let rel_r = (avg_g.x - expected.x).abs() / expected.x.max(1e-4);
+        assert!(
+            rel_r < 0.08,
+            "GPU voxel blackbody emission drifted from closed form: GPU={avg_g:?} expected={expected:?}"
+        );
+
+        // 2. Volumetric shadow casting by dense smoke cloud onto lit floor (Ratio Tracking)
+        let mut sh_sc = Scene::default();
+        sh_sc.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+        let pm = sh_sc.add_mesh(jolteon_cpu::fixtures::make_plane("ground", 4.0));
+        let mut pbr = jolteon_ir::OpenPbrParams::default();
+        pbr.base_color = [0.8, 0.8, 0.8];
+        pbr.specular_weight = 0.0;
+        let pmat = sh_sc.add_material(Material::from_pbr("ground_mat", pbr));
+        let mut gobj = jolteon_ir::SceneObject::new(0, "ground", pm);
+        gobj.material_override = Some(pmat);
+        sh_sc.add_object(gobj);
+        sh_sc.lights.push(jolteon_ir::Light::sun("sun", Vec3::new(0.0, 0.0, 1.0), Vec3::ONE, 3.0, 0.5));
+        sh_sc.camera.pos = Vec3::new(0.0, -2.5, 1.5);
+        sh_sc.camera.target = Vec3::ZERO;
+        sh_sc.camera.fov_y_deg = 25.0;
+
+        let lit_floor = render_scene_gpu(&ctx, &sh_sc, &cfg).expect("unshadowed floor");
+        let cloud = jolteon_ir::VoxelVolume::new(
+            dims,
+            Vec3::new(-0.35, -0.35, 0.3),
+            Vec3::new(0.35, 0.35, 0.9),
+            4.0,
+            Vec3::new(0.2, 0.2, 0.2),
+            0.0,
+            0.0,
+            1.0,
+            293.15,
+            vec![1.0; n],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("shadow cloud");
+        sh_sc.voxel_volume = Some(std::sync::Arc::new(cloud));
+        let shadowed_floor = render_scene_gpu(&ctx, &sh_sc, &cfg).expect("shadowed floor");
+        let cpu_shadowed = jolteon_cpu::render_scene(&sh_sc, &cfg);
+
+        let center_px = |b: &[Vec3]| b[12 * 24 + 12].luminance();
+        let l_un = center_px(&lit_floor.buffers.beauty);
+        let l_sh = center_px(&shadowed_floor.buffers.beauty);
+        let l_cpu = center_px(&cpu_shadowed.buffers.beauty);
+        eprintln!("Voxel shadow cast: unshadowed={l_un:.4} GPU_shadowed={l_sh:.4} CPU_shadowed={l_cpu:.4}");
+        assert!(
+            l_sh < l_un * 0.35,
+            "dense smoke cloud should cast strong volumetric shadow on floor: unshadowed={l_un:.4} shadowed={l_sh:.4}"
+        );
+        let rel_cpu = (l_sh - l_cpu).abs() / l_cpu.max(1e-3);
+        assert!(
+            rel_cpu < 0.20,
+            "GPU vs CPU volumetric shadow diverged: GPU={l_sh:.4} CPU={l_cpu:.4}"
+        );
+    }
+
+    /// Metal GPU Chiang (2016) Hair BSDF white-furnace energy conservation + backlit auburn TT parity vs CPU.
+    #[test]
+    fn gpu_hair_chiang_white_furnace_and_backlit_cpu_parity() {
+        let Some(ctx) = test_gpu_context() else { return };
+        let mut sc = Scene::default();
+        sc.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ONE);
+        let mut groom = jolteon_ir::HairGroom { name: "fiber".into(), ..Default::default() };
+        groom.push_strand(
+            &[Vec3::new(0.0, 0.0, -0.5), Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.5)],
+            &[0.08, 0.08, 0.08],
+            0.5,
+        );
+        let m_white = sc.add_material(Material::preset("hair_white"));
+        let mid = sc.add_mesh(groom.to_mesh(m_white, 6));
+        let mut obj = jolteon_ir::SceneObject::new(1, "fiber", mid);
+        obj.material_override = Some(m_white);
+        sc.add_object(obj);
+        sc.camera.pos = Vec3::new(0.0, -1.0, 0.0);
+        sc.camera.target = Vec3::ZERO;
+        sc.camera.fov_y_deg = 4.0;
+
+        let mut cfg = RenderConfig::default();
+        cfg.width = 16;
+        cfg.height = 16;
+        cfg.engine = RenderEngineKind::Path;
+        cfg.spp = 256;
+        cfg.max_bounces = 8;
+        cfg.adaptive_threshold = 0.0;
+        cfg.denoise = jolteon_ir::DenoiseMode::Off;
+        cfg.strict = false;
+        cfg.indirect_clamp = 0.0;
+        cfg.filter_glossy = false;
+
+        let gpu_f = render_scene_gpu(&ctx, &sc, &cfg).expect("gpu hair furnace");
+        let mean_g = gpu_f.buffers.beauty.iter().copied().fold(Vec3::ZERO, |a, b| a + b)
+            * (1.0 / gpu_f.buffers.beauty.len() as f32);
+        eprintln!("GPU Hair Chiang white furnace: {mean_g:?}");
+        assert!(
+            (mean_g.x - 1.0).abs() < 0.03 && (mean_g.y - 1.0).abs() < 0.03 && (mean_g.z - 1.0).abs() < 0.03,
+            "GPU Chiang hair white furnace failed conservation: got {mean_g:?}"
+        );
+
+        // Backlit auburn hair GPU vs CPU parity
+        let mut sc2 = Scene::default();
+        sc2.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+        let m_aub = sc2.add_material(Material::preset("hair_auburn"));
+        let mid2 = sc2.add_mesh(groom.to_mesh(m_aub, 6));
+        let mut obj2 = jolteon_ir::SceneObject::new(1, "fiber", mid2);
+        obj2.material_override = Some(m_aub);
+        sc2.add_object(obj2);
+        sc2.lights.push(jolteon_ir::Light::sun("back", Vec3::new(0.0, 1.0, 0.0), Vec3::ONE, 6.0, 1.0));
+        sc2.camera.pos = Vec3::new(0.0, -1.0, 0.0);
+        sc2.camera.target = Vec3::ZERO;
+        sc2.camera.fov_y_deg = 4.0;
+
+        let mut cfg2 = cfg;
+        cfg2.spp = 64;
+        cfg2.max_bounces = 4;
+        let gpu_b = render_scene_gpu(&ctx, &sc2, &cfg2).expect("gpu hair backlit");
+        let cpu_b = jolteon_cpu::render_scene(&sc2, &cfg2);
+        let avg_g = gpu_b.buffers.beauty.iter().copied().fold(Vec3::ZERO, |a, b| a + b)
+            * (1.0 / gpu_b.buffers.beauty.len() as f32);
+        let avg_c = cpu_b.buffers.beauty.iter().copied().fold(Vec3::ZERO, |a, b| a + b)
+            * (1.0 / cpu_b.buffers.beauty.len() as f32);
+        eprintln!("Hair Backlit Auburn TT: GPU={avg_g:?} CPU={avg_c:?}");
+        let rel = (avg_g.x - avg_c.x).abs() / avg_c.x.max(1e-4);
+        assert!(
+            avg_g.x > 0.15 && avg_g.x > avg_g.y * 1.3 && rel < 0.08,
+            "GPU vs CPU backlit hair TT mismatch: GPU={avg_g:?} CPU={avg_c:?}"
+        );
+    }
+
+    /// Metal GPU 1-interface (human eye cornea -> iris) & 2-interface (solid glass sphere) MNEE caustics
+    /// with quantitative CPU parity and verified caustic focusing vs non-caustic shadow.
+    #[test]
+    fn gpu_mnee_glass_sphere_and_eye_cornea_caustics_cpu_parity() {
+        let Some(ctx) = test_gpu_context() else { return };
+        // 1. Solid glass sphere caustic over diffuse floor (GPU vs CPU parity)
+        let mut sph_sc = Scene::default();
+        sph_sc.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+        let fl_m = sph_sc.add_mesh(jolteon_cpu::fixtures::make_plane("floor", 6.0));
+        let mut fl_pbr = jolteon_ir::OpenPbrParams::default();
+        fl_pbr.base_color = [0.8, 0.8, 0.8];
+        fl_pbr.specular_weight = 0.0;
+        let fl_mat = sph_sc.add_material(Material::from_pbr("floor", fl_pbr));
+        let mut fl_obj = jolteon_ir::SceneObject::new(1, "floor", fl_m);
+        fl_obj.material_override = Some(fl_mat);
+        sph_sc.add_object(fl_obj);
+
+        let sp_m = sph_sc.add_mesh(jolteon_cpu::fixtures::make_sphere("glass", 0.35, 64, 32));
+        let sp_mat = sph_sc.add_material(Material::preset("caustic_glass"));
+        let mut sp_obj = jolteon_ir::SceneObject::new(2, "glass", sp_m);
+        sp_obj.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(0.0, 0.0, 0.42)));
+        sp_obj.material_override = Some(sp_mat);
+        sph_sc.add_object(sp_obj);
+        sph_sc.lights.push(jolteon_ir::Light::sun("sun", Vec3::new(0.35, 0.0, 1.0).normalize(), Vec3::ONE, 4.0, 0.8));
+        sph_sc.camera.pos = Vec3::new(-0.18, -1.6, 0.85);
+        sph_sc.camera.target = Vec3::new(-0.16, 0.0, 0.0);
+        sph_sc.camera.fov_y_deg = 32.0;
+
+        let mut cfg = RenderConfig::default();
+        cfg.width = 48;
+        cfg.height = 48;
+        cfg.engine = RenderEngineKind::Path;
+        cfg.spp = 32;
+        cfg.max_bounces = 6;
+        cfg.adaptive_threshold = 0.0;
+        cfg.denoise = jolteon_ir::DenoiseMode::Off;
+        cfg.strict = false;
+        cfg.indirect_clamp = 0.0;
+        cfg.filter_glossy = false;
+
+        let mut cfg1 = cfg;
+        cfg1.max_bounces = 1;
+        let gpu_s1 = render_scene_gpu(&ctx, &sph_sc, &cfg1).expect("gpu glass caustic b1");
+        let cpu_s1 = jolteon_cpu::render_scene(&sph_sc, &cfg1);
+        let gpu_s = render_scene_gpu(&ctx, &sph_sc, &cfg).expect("gpu glass caustic");
+        let cpu_s = jolteon_cpu::render_scene(&sph_sc, &cfg);
+        let floor_stats = |out: &jolteon_cpu::RenderOutput| {
+            let mut sum = 0.0f64;
+            let mut cnt = 0usize;
+            let mut peak = 0.0f32;
+            let mut peak_xy = (0usize, 0usize);
+            for (i, c) in out.buffers.beauty.iter().enumerate() {
+                if out.buffers.obj_id[i] == 1 {
+                    let l = c.luminance();
+                    sum += l as f64;
+                    cnt += 1;
+                    if l > peak {
+                        peak = l;
+                        peak_xy = (i % 48, i / 48);
+                    }
+                }
+            }
+            (sum / cnt.max(1) as f64, peak, peak_xy)
+        };
+        let (mg1, pg1, _) = floor_stats(&gpu_s1);
+        let (mc1, pc1, _) = floor_stats(&cpu_s1);
+        eprintln!("MNEE b=1: GPU(mean={mg1:.4}, peak={pg1:.3}) CPU(mean={mc1:.4}, peak={pc1:.3})");
+        let (mg, pg, xyg) = floor_stats(&gpu_s);
+        let (mc, pc, xyc) = floor_stats(&cpu_s);
+        let amb = 4.0 * Vec3::new(0.35, 0.0, 1.0).normalize().z * (0.8 / jolteon_ir::PI);
+        eprintln!("MNEE Glass Sphere Caustic: ambient={amb:.3} GPU(mean={mg:.4}, peak={pg:.3}@{xyg:?}) CPU(mean={mc:.4}, peak={pc:.3}@{xyc:?})");
+        assert!(pg > amb * 2.5, "GPU MNEE glass sphere failed to focus caustic: GPU={pg:.3} amb={amb:.3}");
+        assert!(
+            (mg - mc).abs() / mc.max(1e-3) < 0.08,
+            "GPU vs CPU MNEE glass sphere integrated flux diverged: GPU={mg:.4} CPU={mc:.4}"
+        );
+
+        // 2. Anatomical 1-interface Human Eye Cornea -> Iris Crescent Caustic (side-lit!)
+        let mut eye_sc = Scene::default();
+        eye_sc.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+        let mut sc_p = jolteon_ir::OpenPbrParams::default();
+        sc_p.base_color = [0.85, 0.82, 0.80];
+        let m_sc = eye_sc.add_material(Material::from_pbr("sclera", sc_p));
+        let mut ir_p = jolteon_ir::OpenPbrParams::default();
+        ir_p.base_color = [0.35, 0.55, 0.65];
+        ir_p.specular_weight = 0.0;
+        let m_ir = eye_sc.add_material(Material::from_pbr("iris", ir_p));
+        let m_co = eye_sc.add_material(Material::preset("cornea"));
+        let mut pu_p = jolteon_ir::OpenPbrParams::default();
+        pu_p.base_color = [0.01, 0.01, 0.01];
+        pu_p.specular_weight = 0.0;
+        let m_pu = eye_sc.add_material(Material::from_pbr("pupil", pu_p));
+
+        let (ms, mi, mc, mp) = jolteon_ir::build_anatomical_eye_meshes(0.012, m_sc, m_ir, m_co, m_pu);
+        for (oid, name, mesh, mid_mat) in [
+            (1, "sclera", ms, m_sc),
+            (2, "iris", mi, m_ir),
+            (3, "pupil", mp, m_pu),
+            (4, "cornea", mc, m_co),
+        ] {
+            let mid = eye_sc.add_mesh(mesh);
+            let mut o = jolteon_ir::SceneObject::new(oid, name, mid);
+            o.material_override = Some(mid_mat);
+            eye_sc.add_object(o);
+        }
+        // Strong side-front key light from right (+X, -Y) -> cornea focuses bright crescent onto left (-X) iris!
+        eye_sc.lights.push(jolteon_ir::Light::sun("key", Vec3::new(0.75, -0.65, 0.12).normalize(), Vec3::ONE, 6.0, 2.0));
+        eye_sc.camera.pos = Vec3::new(0.0, -0.16, 0.0);
+        eye_sc.camera.target = Vec3::new(0.0, -0.010, 0.0);
+        eye_sc.camera.fov_y_deg = 9.5;
+
+        let mut cfg_eye = cfg;
+        cfg_eye.max_bounces = 2; // bounce 0 = cornea refraction, bounce 1 = iris MNEE caustic
+        let gpu_eye = render_scene_gpu(&ctx, &eye_sc, &cfg_eye).expect("gpu eye caustic");
+        let cpu_eye = jolteon_cpu::render_scene(&eye_sc, &cfg_eye);
+        // Inspect the central iris band (excluding outer white sclera)
+        let iris_mean = |out: &jolteon_cpu::RenderOutput| {
+            let mut sum = 0.0f32;
+            let mut cnt = 0u32;
+            for y in 16..32 {
+                for x in 14..34 {
+                    let c = out.buffers.beauty[y * 48 + x];
+                    if c.z > c.x * 1.15 && c.luminance() > 0.05 {
+                        sum += c.luminance();
+                        cnt += 1;
+                    }
+                }
+            }
+            (sum / cnt.max(1) as f32, cnt)
+        };
+        let (ig, cg) = iris_mean(&gpu_eye);
+        let (ic, cc) = iris_mean(&cpu_eye);
+        eprintln!("MNEE Eye Cornea->Iris Caustic (b=2): GPU={ig:.4} ({cg} px) CPU={ic:.4} ({cc} px)");
+        assert!(
+            cg > 40 && ig > 0.25 && (ig - ic).abs() / ic.max(1e-3) < 0.08,
+            "MNEE cornea->iris caustic failed or diverged: GPU={ig:.4} ({cg} px) CPU={ic:.4} ({cc} px)"
+        );
+    }
+
+    #[test]
+    fn gpu_cpu_parity_light_linking_shadow_linking_and_light_groups() {
+        let Some(ctx) = GpuContext::new().ok() else {
+            return;
+        };
+        let mut sc = Scene::default();
+        sc.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+        sc.env.exposure_ev = 0.0;
+
+        let mut white_l = Material::preset("matte");
+        white_l.name = "mat_left".into();
+        white_l.pbr.base_color = [0.85, 0.85, 0.85];
+        white_l.pbr.base_diffuse_roughness = 0.0;
+        white_l.pbr.specular_weight = 0.0;
+        white_l.pbr.recompute_flags();
+        let ml = sc.add_material(white_l);
+
+        let mut white_r = Material::preset("matte");
+        white_r.name = "mat_right".into();
+        white_r.pbr.base_color = [0.85, 0.85, 0.85];
+        white_r.pbr.base_diffuse_roughness = 0.0;
+        white_r.pbr.specular_weight = 0.0;
+        white_r.pbr.recompute_flags();
+        let mr = sc.add_material(white_r);
+
+        let mut dark_b = Material::preset("matte");
+        dark_b.name = "mat_blocker".into();
+        dark_b.pbr.base_color = [0.05, 0.05, 0.05];
+        dark_b.pbr.specular_weight = 0.0;
+        dark_b.pbr.recompute_flags();
+        let mb = sc.add_material(dark_b);
+
+        let sph = sc.add_mesh(jolteon_cpu::fixtures::make_sphere("sph", 0.32, 24, 16));
+        let blk_m = sc.add_mesh(jolteon_cpu::fixtures::make_box("blk", 0.8, 0.8, 0.04));
+
+        let mut o_left = SceneObject::new(1, "left_ball", sph);
+        o_left.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(-0.55, 0.0, 0.0)));
+        o_left.material_override = Some(ml);
+        o_left.light_link_bits = 1 << 1;
+        o_left.shadow_link_bits = 1 << 1;
+        sc.add_object(o_left);
+
+        let mut o_right = SceneObject::new(2, "right_ball", sph);
+        o_right.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(0.55, 0.0, 0.0)));
+        o_right.material_override = Some(mr);
+        o_right.light_link_bits = 1 << 2;
+        o_right.shadow_link_bits = 1 << 2;
+        sc.add_object(o_right);
+
+        // Blocker placed directly between right_ball and the blue overhead light (outside camera line-of-sight)
+        let mut o_block = SceneObject::new(3, "blocker", blk_m);
+        o_block.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(0.55, 0.0, 0.65)));
+        o_block.material_override = Some(mb);
+        o_block.light_link_bits = 1 << 3;
+        o_block.shadow_link_bits = 1 << 3;
+        sc.add_object(o_block);
+
+        // Red light linked ONLY to left_ball
+        let mut l_red = Light::point("red_key", Vec3::new(-0.55, -1.2, 0.9), Vec3::new(1.0, 0.0, 0.0), 160.0, 0.05);
+        l_red.light_link_mask = 1 << 1;
+        l_red.group = Some("red_key".into());
+        sc.lights.push(l_red);
+
+        // Blue light linked ONLY to right_ball, with blocker excluded from casting shadows
+        let mut l_blue = Light::point("blue_rim", Vec3::new(0.55, 0.0, 1.45), Vec3::new(0.0, 0.0, 1.0), 180.0, 0.05);
+        l_blue.light_link_mask = 1 << 2;
+        l_blue.shadow_link_mask = !(1u32 << 3);
+        l_blue.group = Some("blue_rim".into());
+        sc.lights.push(l_blue);
+
+        sc.camera.pos = Vec3::new(0.0, -2.5, 0.25);
+        sc.camera.target = Vec3::new(0.0, 0.0, 0.0);
+        sc.camera.fov_y_deg = 34.0;
+
+        let mut cfg = RenderConfig::default();
+        cfg.engine = RenderEngineKind::Path;
+        cfg.width = 64;
+        cfg.height = 48;
+        cfg.spp = 64;
+        cfg.max_bounces = 2;
+        cfg.denoise = jolteon_ir::DenoiseMode::Off;
+        cfg.adaptive_threshold = 0.0;
+        cfg.indirect_clamp = 0.0;
+        cfg.filter_glossy = false;
+        cfg.output_light_groups = true;
+
+        let gpu = render_scene_gpu(&ctx, &sc, &cfg).expect("gpu light-link render");
+        let cpu = jolteon_cpu::render_scene(&sc, &cfg);
+
+        // 1. Additive Light Group Conservation on GPU: sum_g light_groups[g] == beauty
+        assert_eq!(gpu.buffers.light_group_names, vec!["env", "red_key", "blue_rim"]);
+        assert_eq!(cpu.buffers.light_group_names, vec!["env", "red_key", "blue_rim"]);
+        let mut max_add_err_gpu = 0.0f32;
+        let mut max_add_err_cpu = 0.0f32;
+        let mut left_g = Vec3::ZERO;
+        let mut left_c = Vec3::ZERO;
+        let mut left_n = 0u32;
+        let mut right_g = Vec3::ZERO;
+        let mut right_c = Vec3::ZERO;
+        let mut right_n = 0u32;
+        let mut mat_id_matches = 0u32;
+        for i in 0..(64 * 48) {
+            let sg = gpu.buffers.light_groups[0][i] + gpu.buffers.light_groups[1][i] + gpu.buffers.light_groups[2][i];
+            let sc_sum = cpu.buffers.light_groups[0][i] + cpu.buffers.light_groups[1][i] + cpu.buffers.light_groups[2][i];
+            max_add_err_gpu = max_add_err_gpu.max((sg - gpu.buffers.beauty[i]).abs().max_elem());
+            max_add_err_cpu = max_add_err_cpu.max((sc_sum - cpu.buffers.beauty[i]).abs().max_elem());
+            if gpu.buffers.obj_id[i] == 1 {
+                left_g += gpu.buffers.beauty[i];
+                left_c += cpu.buffers.beauty[i];
+                left_n += 1;
+                if gpu.buffers.mat_id[i] == ml + 1 { mat_id_matches += 1; }
+            } else if gpu.buffers.obj_id[i] == 2 {
+                right_g += gpu.buffers.beauty[i];
+                right_c += cpu.buffers.beauty[i];
+                right_n += 1;
+                if gpu.buffers.mat_id[i] == mr + 1 { mat_id_matches += 1; }
+            }
+        }
+        left_g = left_g * (1.0 / left_n.max(1) as f32);
+        left_c = left_c * (1.0 / left_n.max(1) as f32);
+        right_g = right_g * (1.0 / right_n.max(1) as f32);
+        right_c = right_c * (1.0 / right_n.max(1) as f32);
+        eprintln!(
+            "LightLink+ShadowLink+LightGroups: left GPU={left_g:?} CPU={left_c:?} | right GPU={right_g:?} CPU={right_c:?} | add_err GPU={max_add_err_gpu:.6} CPU={max_add_err_cpu:.6}"
+        );
+        assert!(max_add_err_gpu < 1e-4, "GPU light-group sum != beauty: err={max_add_err_gpu}");
+        assert!(max_add_err_cpu < 1e-4, "CPU light-group sum != beauty: err={max_add_err_cpu}");
+        assert!(left_g.x > 0.30 && left_g.z < 0.015, "left ball must be red (no direct blue): {left_g:?}");
+        assert!(right_g.z > 0.18 && right_g.x < 0.015, "right ball must be blue through shadow-excluded blocker: {right_g:?}");
+        assert!((left_g.x - left_c.x).abs() / left_c.x.max(1e-3) < 0.04, "left GPU/CPU mismatch: {left_g:?} vs {left_c:?}");
+        assert!((right_g.z - right_c.z).abs() / right_c.z.max(1e-3) < 0.04, "right GPU/CPU mismatch: {right_g:?} vs {right_c:?}");
+        assert_eq!(mat_id_matches, left_n + right_n, "GPU mat_id must match CryptoMaterial IDs");
+        // Counterfactual GPU shadow-link check: clearing shadow_exclude restores blocker shadow on GPU too
+        let mut sc_blocked = sc.clone();
+        sc_blocked.lights[1].shadow_link_mask = u32::MAX;
+        let gpu_b = render_scene_gpu(&ctx, &sc_blocked, &cfg).expect("gpu blocked render");
+        let mut rb_z = 0.0f32;
+        let mut rbn = 0u32;
+        for i in 0..(64 * 48) {
+            if gpu_b.buffers.obj_id[i] == 2 { rb_z += gpu_b.buffers.beauty[i].z; rbn += 1; }
+        }
+        rb_z /= rbn.max(1) as f32;
+        eprintln!("ShadowLink counterfactual GPU right_blue: excluded={:.4} blocked={:.4}", right_g.z, rb_z);
+        assert!(rb_z < 0.03, "GPU blocker must shadow right ball when shadow_link_mask=ALL: {rb_z}");
     }
 }

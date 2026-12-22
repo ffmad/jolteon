@@ -5,7 +5,8 @@
 //!   & `*_LOD1`/`*_LOD2` LOD meshes, Y-up -> Z-up transform.
 //! - Wavefront `.obj`, Binary & ASCII `.stl`, Minimal OpenUSD `.usda`.
 
-use crate::encode::decode_png_rgba;
+use crate::encode::{decode_png_gray16, decode_png_rgb16, decode_png_rgba};
+use crate::env::{load_openexr_env, load_radiance_hdr};
 use crate::jpeg::decode_jpeg_rgba;
 use jolteon_ir::{
     CameraProjection, Light, Mat4, Material, MaterialTextures, Mesh, OpenPbrParams, Scene,
@@ -49,6 +50,49 @@ pub fn decode_image_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     }
 }
 
+/// Auto-detect and decode an image into a `Texture2D`, preserving full 16-bit/32-bit float precision
+/// (`rgba32f`) for 16-bit PNGs (gray16/rgb16), OpenEXR (`.exr`), and Radiance `.hdr` when `!is_srgb`.
+pub fn decode_image_texture(name: impl Into<String>, bytes: &[u8], is_srgb: bool) -> Result<Texture2D, String> {
+    let name = name.into();
+    if bytes.len() >= 4 && &bytes[0..4] == &[0x76, 0x2f, 0x31, 0x01] {
+        return load_openexr_env(&name, bytes);
+    }
+    if bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE") {
+        return load_radiance_hdr(&name, bytes);
+    }
+    if !is_srgb && bytes.len() >= 26 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let bit_depth = bytes[24];
+        let color_type = bytes[25];
+        if bit_depth == 16 && color_type == 0 {
+            if let Ok((w, h, gray16)) = decode_png_gray16(bytes) {
+                let mut f32_rgba = Vec::with_capacity(gray16.len() * 4);
+                const INV: f32 = 1.0 / 65535.0;
+                for v in gray16 {
+                    let f = v as f32 * INV;
+                    f32_rgba.extend_from_slice(&[f, f, f, 1.0]);
+                }
+                return Ok(Texture2D::from_rgba32f(name, w, h, f32_rgba));
+            }
+        } else if bit_depth == 16 && color_type == 2 {
+            if let Ok((w, h, rgb16)) = decode_png_rgb16(bytes) {
+                let mut f32_rgba = Vec::with_capacity((rgb16.len() / 3) * 4);
+                const INV: f32 = 1.0 / 65535.0;
+                for px in rgb16.chunks_exact(3) {
+                    f32_rgba.extend_from_slice(&[
+                        px[0] as f32 * INV,
+                        px[1] as f32 * INV,
+                        px[2] as f32 * INV,
+                        1.0,
+                    ]);
+                }
+                return Ok(Texture2D::from_rgba32f(name, w, h, f32_rgba));
+            }
+        }
+    }
+    let (w, h, rgba) = decode_image_rgba(bytes)?;
+    Ok(Texture2D::from_rgba8(name, w, h, rgba, is_srgb))
+}
+
 /// Dispatch loader by extension (`.glb`, `.gltf`, `.obj`, `.stl`, `.usda`, `.blend`).
 pub fn load_scene_bytes(scene: &mut Scene, bytes: &[u8], ext: &str, alias: &str) -> Result<Vec<usize>, String> {
     if scene.meshes.is_empty() && scene.objects.is_empty() && scene.textures.is_empty() {
@@ -77,8 +121,9 @@ fn decode_scene_bytes(scene: &mut Scene, bytes: &[u8], ext: &str, alias: &str) -
         "obj" => load_obj(scene, bytes, alias),
         "stl" => load_stl(scene, bytes, alias),
         "usda" => load_usda(scene, bytes, alias),
+        "hair" => load_yuksel_hair(scene, bytes, alias),
         "blend" => crate::blend::load_blend_sdna(scene, bytes, alias),
-        other => Err(format!("unsupported format '.{other}' (expected .glb, .gltf, .obj, .stl, .usda, .blend)")),
+        other => Err(format!("unsupported format '.{other}' (expected .glb, .gltf, .obj, .stl, .usda, .hair, .blend)")),
     }
 }
 
@@ -507,16 +552,148 @@ pub struct ActorOverride {
     pub pivots: BTreeMap<String, PivotOverride>,
 }
 
-/// Rigid glTF node hierarchy and animation clips for zero-copy in-memory pose evaluation.
+/// glTF node hierarchy, animation clips, and morph/skin deformers for in-memory pose evaluation.
 #[derive(Clone, Debug, Default)]
 pub struct GlbRig {
     nodes: Vec<GlbRigNode>,
     roots: Vec<usize>,
     clips: Vec<GlbClip>,
     lights: Vec<GlbRigLight>,
+    skins: Vec<GlbSkin>,
+    deform_data: Vec<MeshDeformData>,
+    deformers: Vec<GlbDeformer>,
     actor_nodes: BTreeMap<String, usize>,
     actor_pivots: BTreeMap<String, BTreeMap<String, usize>>,
     actor_scene_objs: BTreeMap<String, Vec<usize>>,
+}
+
+#[derive(Clone, Debug)]
+struct GlbSkin {
+    joints: Vec<usize>,
+    inverse_bind_matrices: Vec<Mat4>,
+}
+
+#[derive(Clone, Debug)]
+struct MorphTargetDeltas {
+    position_deltas: Vec<Vec3>,
+    normal_deltas: Vec<Vec3>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MeshDeformData {
+    rest_positions: Vec<Vec3>,
+    rest_normals: Vec<Vec3>,
+    rest_tangents: Vec<[f32; 4]>,
+    morph_targets: Vec<MorphTargetDeltas>,
+    default_weights: Vec<f32>,
+    joints_0: Vec<[u16; 4]>,
+    weights_0: Vec<[f32; 4]>,
+    joints_1: Vec<[u16; 4]>,
+    weights_1: Vec<[f32; 4]>,
+}
+
+#[derive(Clone, Debug)]
+struct GlbDeformer {
+    node_idx: usize,
+    obj_idx: usize,
+    mesh_idx: usize,
+    skin_idx: Option<usize>,
+    deform_data_idx: usize,
+    rest_weights: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+struct GlbMorphTrack {
+    node: usize,
+    num_targets: usize,
+    interp: GlbInterp,
+    times: Vec<f32>,
+    values: Vec<f32>,
+}
+
+impl GlbMorphTrack {
+    fn sample(&self, seconds: f32) -> Vec<f32> {
+        let m = self.num_targets;
+        let n = self.times.len();
+        if m == 0 || n == 0 {
+            return vec![0.0; m];
+        }
+        let val_slice = |i: usize| -> &[f32] {
+            let base = match self.interp {
+                GlbInterp::CubicSpline => (i * 3 + 1) * m,
+                _ => i * m,
+            };
+            &self.values[base..base + m]
+        };
+        if seconds <= self.times[0] || n == 1 {
+            return val_slice(0).to_vec();
+        }
+        if seconds >= self.times[n - 1] {
+            return val_slice(n - 1).to_vec();
+        }
+        let idx = self.times.partition_point(|&t| t <= seconds).saturating_sub(1).min(n - 2);
+        let t0 = self.times[idx];
+        let t1 = self.times[idx + 1];
+        let dt = t1 - t0;
+        if dt <= 1e-12 || self.interp == GlbInterp::Step {
+            return val_slice(idx).to_vec();
+        }
+        let s = ((seconds - t0) / dt).clamp(0.0, 1.0);
+        match self.interp {
+            GlbInterp::Step => unreachable!(),
+            GlbInterp::Linear => {
+                let a = val_slice(idx);
+                let b = val_slice(idx + 1);
+                (0..m).map(|k| a[k] + (b[k] - a[k]) * s).collect()
+            }
+            GlbInterp::CubicSpline => {
+                let v0 = &self.values[(idx * 3 + 1) * m..(idx * 3 + 2) * m];
+                let out0 = &self.values[(idx * 3 + 2) * m..(idx * 3 + 3) * m];
+                let in1 = &self.values[((idx + 1) * 3) * m..((idx + 1) * 3 + 1) * m];
+                let v1 = &self.values[((idx + 1) * 3 + 1) * m..((idx + 1) * 3 + 2) * m];
+                let s2 = s * s;
+                let s3 = s2 * s;
+                let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+                let h10 = s3 - 2.0 * s2 + s;
+                let h01 = -2.0 * s3 + 3.0 * s2;
+                let h11 = s3 - s2;
+                (0..m)
+                    .map(|k| h00 * v0[k] + h10 * dt * out0[k] + h01 * v1[k] + h11 * dt * in1[k])
+                    .collect()
+            }
+        }
+    }
+}
+
+#[inline]
+fn transform_normal_3x3(m: Mat4, n: Vec3) -> Vec3 {
+    let c = m.cols;
+    let a00 = c[0][0]; let a01 = c[1][0]; let a02 = c[2][0];
+    let a10 = c[0][1]; let a11 = c[1][1]; let a12 = c[2][1];
+    let a20 = c[0][2]; let a21 = c[1][2]; let a22 = c[2][2];
+    let cof00 = a11 * a22 - a12 * a21;
+    let cof01 = -(a10 * a22 - a12 * a20);
+    let cof02 = a10 * a21 - a11 * a20;
+    let cof10 = -(a01 * a22 - a02 * a21);
+    let cof11 = a00 * a22 - a02 * a20;
+    let cof12 = -(a00 * a21 - a01 * a20);
+    let cof20 = a01 * a12 - a02 * a11;
+    let cof21 = -(a00 * a12 - a02 * a10);
+    let cof22 = a00 * a11 - a01 * a10;
+    let det = a00 * cof00 + a01 * cof01 + a02 * cof02;
+    let mut out = Vec3::new(
+        cof00 * n.x + cof01 * n.y + cof02 * n.z,
+        cof10 * n.x + cof11 * n.y + cof12 * n.z,
+        cof20 * n.x + cof21 * n.y + cof22 * n.z,
+    );
+    if det < 0.0 {
+        out = -out;
+    }
+    if out.len_sq() > 1e-16 {
+        out.normalize()
+    } else {
+        Vec3::Z
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -537,6 +714,7 @@ pub struct GlbClip {
     pub name: String,
     pub duration_s: f32,
     tracks: Vec<GlbTrack>,
+    morph_tracks: Vec<GlbMorphTrack>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -674,6 +852,203 @@ impl GlbTrack {
 impl GlbRig {
     pub fn clip_names(&self) -> Vec<&str> {
         self.clips.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    /// True when the loaded glTF contains any skinned or morph-target deformed mesh instances
+    /// whose vertex buffers change with pose (requiring BLAS/BVH rebuild on pose changes).
+    pub fn has_deformers(&self) -> bool {
+        !self.deformers.is_empty()
+    }
+
+    fn evaluate_deformers(
+        &self,
+        scene: &mut Scene,
+        node_worlds_zup: &[Mat4],
+        morph_overrides: Option<&BTreeMap<usize, Vec<f32>>>,
+    ) -> Result<(), String> {
+        for def in &self.deformers {
+            let data = self
+                .deform_data
+                .get(def.deform_data_idx)
+                .ok_or_else(|| format!("missing deform data {}", def.deform_data_idx))?;
+            let weights: &[f32] = morph_overrides
+                .and_then(|m| m.get(&def.node_idx))
+                .map(Vec::as_slice)
+                .unwrap_or(&def.rest_weights);
+            let v_count = data.rest_positions.len();
+            let has_normals = data.rest_normals.len() == v_count;
+            let has_tangents = data.rest_tangents.len() == v_count;
+
+            // Step 1: glTF 2.0 §3.7.2.1 — apply morph targets FIRST in rest local Y-up space.
+            let mut pos_buf = data.rest_positions.clone();
+            let mut nrm_buf = if has_normals {
+                data.rest_normals.clone()
+            } else {
+                Vec::new()
+            };
+            for (ti, target) in data.morph_targets.iter().enumerate() {
+                let w = weights.get(ti).copied().unwrap_or(0.0);
+                if w.abs() <= 1e-12 {
+                    continue;
+                }
+                for (vi, p) in pos_buf.iter_mut().enumerate() {
+                    if let Some(&dp) = target.position_deltas.get(vi) {
+                        *p += dp * w;
+                    }
+                }
+                if has_normals && target.normal_deltas.len() == v_count {
+                    for (vi, n) in nrm_buf.iter_mut().enumerate() {
+                        *n += target.normal_deltas[vi] * w;
+                    }
+                }
+            }
+            if has_normals {
+                for n in &mut nrm_buf {
+                    if n.len_sq() > 1e-16 {
+                        *n = n.normalize();
+                    }
+                }
+            }
+
+            // Step 2: glTF 2.0 §3.7.3.2 — apply linear-blend skinning SECOND.
+            if let Some(si) = def.skin_idx {
+                let skin = self
+                    .skins
+                    .get(si)
+                    .ok_or_else(|| format!("missing glTF skin {si}"))?;
+                let mut joint_mats: Vec<Mat4> = Vec::with_capacity(skin.joints.len());
+                for (ji, &joint_node) in skin.joints.iter().enumerate() {
+                    let jw = node_worlds_zup
+                        .get(joint_node)
+                        .copied()
+                        .ok_or_else(|| format!("skin {si} joint node {joint_node} out of range"))?;
+                    let ibm = skin
+                        .inverse_bind_matrices
+                        .get(ji)
+                        .copied()
+                        .unwrap_or(Mat4::IDENTITY);
+                    joint_mats.push(jw * ibm);
+                }
+                let has_set1 = data.joints_1.len() == v_count && data.weights_1.len() == v_count;
+                let mut out_pos = vec![Vec3::ZERO; v_count];
+                let mut out_nrm = if has_normals {
+                    vec![Vec3::Z; v_count]
+                } else {
+                    Vec::new()
+                };
+                let mut out_tan = if has_tangents {
+                    vec![[1.0f32, 0.0, 0.0, 1.0]; v_count]
+                } else {
+                    Vec::new()
+                };
+                for vi in 0..v_count {
+                    let j0 = data.joints_0.get(vi).copied().unwrap_or([0; 4]);
+                    let w0 = data.weights_0.get(vi).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
+                    let mut sum_cols = [[0.0f32; 4]; 4];
+                    let mut w_sum = 0.0f32;
+                    for lane in 0..4 {
+                        let w = w0[lane];
+                        if w.abs() <= 1e-12 {
+                            continue;
+                        }
+                        let jm = joint_mats
+                            .get(j0[lane] as usize)
+                            .ok_or_else(|| format!("skin {si} joint index {} out of range", j0[lane]))?;
+                        w_sum += w;
+                        for c in 0..4 {
+                            for r in 0..4 {
+                                sum_cols[c][r] += jm.cols[c][r] * w;
+                            }
+                        }
+                    }
+                    if has_set1 {
+                        let j1 = data.joints_1[vi];
+                        let w1 = data.weights_1[vi];
+                        for lane in 0..4 {
+                            let w = w1[lane];
+                            if w.abs() <= 1e-12 {
+                                continue;
+                            }
+                            let jm = joint_mats
+                                .get(j1[lane] as usize)
+                                .ok_or_else(|| format!("skin {si} joint index {} out of range", j1[lane]))?;
+                            w_sum += w;
+                            for c in 0..4 {
+                                for r in 0..4 {
+                                    sum_cols[c][r] += jm.cols[c][r] * w;
+                                }
+                            }
+                        }
+                    }
+                    let skin_m = if w_sum > 1e-8 {
+                        let inv_w = 1.0 / w_sum;
+                        for c in 0..4 {
+                            for r in 0..4 {
+                                sum_cols[c][r] *= inv_w;
+                            }
+                        }
+                        Mat4 { cols: sum_cols }
+                    } else {
+                        Mat4::yup_to_zup()
+                    };
+                    out_pos[vi] = skin_m.transform_point(pos_buf[vi]);
+                    if has_normals {
+                        out_nrm[vi] = transform_normal_3x3(skin_m, nrm_buf[vi]);
+                    }
+                    if has_tangents {
+                        let t = data.rest_tangents[vi];
+                        let tv = skin_m.transform_vector(Vec3::new(t[0], t[1], t[2]));
+                        let tn = if tv.len_sq() > 1e-16 { tv.normalize() } else { Vec3::X };
+                        out_tan[vi] = [tn.x, tn.y, tn.z, t[3]];
+                    }
+                }
+                if let Some(mesh_arc) = scene.meshes.get_mut(def.mesh_idx) {
+                    let mesh = std::sync::Arc::make_mut(mesh_arc);
+                    mesh.positions = out_pos;
+                    if has_normals {
+                        mesh.normals = out_nrm;
+                    } else {
+                        mesh.normals.clear();
+                        mesh.ensure_normals();
+                    }
+                    if has_tangents {
+                        mesh.tangents = out_tan;
+                    } else {
+                        mesh.tangents.clear();
+                        mesh.ensure_tangents();
+                    }
+                    mesh.recompute_bounds();
+                }
+                // glTF 2.0 §3.7.3.2: skinned mesh vertices are already in world Z-up space;
+                // ignore the mesh node's own world transform.
+                if let Some(obj) = scene.objects.get_mut(def.obj_idx) {
+                    obj.set_transform(Mat4::IDENTITY);
+                }
+            } else {
+                // Morph-only mesh: write morphed local Y-up vertices and keep node world_zup transform.
+                if let Some(mesh_arc) = scene.meshes.get_mut(def.mesh_idx) {
+                    let mesh = std::sync::Arc::make_mut(mesh_arc);
+                    mesh.positions = pos_buf;
+                    if has_normals {
+                        mesh.normals = nrm_buf;
+                    } else {
+                        mesh.normals.clear();
+                        mesh.ensure_normals();
+                    }
+                    if !has_tangents {
+                        mesh.tangents.clear();
+                        mesh.ensure_tangents();
+                    }
+                    mesh.recompute_bounds();
+                }
+                if let Some(obj) = scene.objects.get_mut(def.obj_idx) {
+                    if let Some(&wm) = node_worlds_zup.get(def.node_idx) {
+                        obj.set_transform(wm);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn lights(&self) -> &[GlbRigLight] {
@@ -831,11 +1206,14 @@ impl GlbRig {
                 actor_worlds.insert(aid.clone(), wm);
             }
         }
+        if !self.deformers.is_empty() {
+            self.evaluate_deformers(scene, &cur_worlds, None)?;
+        }
         Ok((actor_worlds, cur_worlds))
     }
 
-    /// Evaluate rigid node transforms for rest pose (`None`) or a named clip timestamp and
-    /// update the bound `SceneObject` transforms in memory without re-importing the GLB.
+    /// Evaluate rigid, skinned, and morph-target transforms for rest pose (`None`) or a named clip
+    /// timestamp and update the bound `SceneObject` transforms & deformed mesh vertices in memory.
     pub fn apply_pose(&self, scene: &mut Scene, pose: Option<(&str, f64)>) -> Result<(), String> {
         if self.nodes.is_empty() {
             if let Some((name, _)) = pose {
@@ -847,6 +1225,7 @@ impl GlbRig {
         let mut r_arr: Vec<[f32; 4]> = self.nodes.iter().map(|n| n.rest_r).collect();
         let mut s_arr: Vec<Vec3> = self.nodes.iter().map(|n| n.rest_s).collect();
         let use_matrix: Vec<bool> = self.nodes.iter().map(|n| n.rest_matrix.is_some()).collect();
+        let mut morph_overrides: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
 
         if let Some((clip_name, seconds)) = pose {
             let clip = self
@@ -875,6 +1254,12 @@ impl GlbRig {
                     GlbTrackPath::Scale => s_arr[tr.node] = Vec3::new(v[0], v[1], v[2]),
                 }
             }
+            for mt in &clip.morph_tracks {
+                if mt.node >= self.nodes.len() {
+                    continue;
+                }
+                morph_overrides.insert(mt.node, mt.sample(ts));
+            }
         }
 
         let locals: Vec<Mat4> = (0..self.nodes.len())
@@ -887,14 +1272,17 @@ impl GlbRig {
             })
             .collect();
 
+        let mut cur_worlds = vec![Mat4::IDENTITY; self.nodes.len()];
         fn propagate(
             ni: usize,
             parent_m: Mat4,
             nodes: &[GlbRigNode],
             locals: &[Mat4],
+            cur_worlds: &mut [Mat4],
             scene: &mut Scene,
         ) {
             let world_m = parent_m * locals[ni];
+            cur_worlds[ni] = world_m;
             for &oi in &nodes[ni].scene_objs {
                 if let Some(obj) = scene.objects.get_mut(oi) {
                     obj.set_transform(world_m);
@@ -902,7 +1290,7 @@ impl GlbRig {
             }
             for &ci in &nodes[ni].children {
                 if ci < nodes.len() {
-                    propagate(ci, world_m, nodes, locals, scene);
+                    propagate(ci, world_m, nodes, locals, cur_worlds, scene);
                 }
             }
         }
@@ -910,8 +1298,16 @@ impl GlbRig {
         let yup_to_zup = Mat4::yup_to_zup();
         for &root_i in &self.roots {
             if root_i < self.nodes.len() {
-                propagate(root_i, yup_to_zup, &self.nodes, &locals, scene);
+                propagate(root_i, yup_to_zup, &self.nodes, &locals, &mut cur_worlds, scene);
             }
+        }
+        if !self.deformers.is_empty() {
+            let ov = if morph_overrides.is_empty() {
+                None
+            } else {
+                Some(&morph_overrides)
+            };
+            self.evaluate_deformers(scene, &cur_worlds, ov)?;
         }
         Ok(())
     }
@@ -1193,6 +1589,11 @@ fn load_gltf_core_with_rig<'a>(
             if let Some(v) = ext.get("KHR_materials_transmission").and_then(|e| e.get("transmissionFactor")).and_then(|v| v.as_f32()) {
                 pbr.transmission_weight = v;
             }
+            if let Some(dt) = ext.get("KHR_materials_diffuse_transmission") {
+                if let Some(f) = dt.get("diffuseTransmissionFactor").and_then(|v| v.as_f32()) {
+                    pbr.diffuse_transmission_weight = f.clamp(0.0, 1.0);
+                }
+            }
             if let Some(d) = ext.get("KHR_materials_dispersion").and_then(|e| e.get("dispersion")).and_then(|v| v.as_f32()) {
                 pbr.transmission_dispersion = d.max(0.0);
             }
@@ -1230,6 +1631,36 @@ fn load_gltf_core_with_rig<'a>(
                 if let Some(ior) = ir.get("iridescenceIor").and_then(|v| v.as_f32()) { pbr.thin_film_ior = ior; }
                 if let Some(th) = ir.get("iridescenceThicknessMaximum").and_then(|v| v.as_f32()) { pbr.thin_film_thickness_nm = th; }
             }
+            if let Some(vs) = ext.get("KHR_materials_volume_scatter") {
+                if let Some(g) = vs.get("scatterAnisotropy").and_then(|v| v.as_f32()) {
+                    pbr.sss_anisotropy = g.clamp(-0.9, 0.9);
+                }
+                if pbr.transmission_weight <= 0.01 {
+                    pbr.sss_weight = 1.0;
+                    if let Some(mc) = vs.get("multiscatterColor").and_then(|v| v.as_vec3()) {
+                        let d = if pbr.transmission_depth > 1e-6 { pbr.transmission_depth } else { 0.005 };
+                        pbr.sss_radius = [
+                            (mc[0].max(0.05) * d).max(1e-5),
+                            (mc[1].max(0.05) * d).max(1e-5),
+                            (mc[2].max(0.05) * d).max(1e-5),
+                        ];
+                    }
+                }
+            }
+            if let Some(sub) = ext.get("KHR_materials_subsurface") {
+                if let Some(w) = sub.get("subsurfaceFactor").and_then(|v| v.as_f32()) {
+                    pbr.sss_weight = w.clamp(0.0, 1.0);
+                }
+                if let Some(r) = sub.get("subsurfaceRadius").and_then(|v| v.as_vec3()) {
+                    pbr.sss_radius = [r[0].max(0.0), r[1].max(0.0), r[2].max(0.0)];
+                } else if let Some(r) = sub.get("subsurfaceRadius").and_then(|v| v.as_f32()) {
+                    let rv = r.max(0.0);
+                    pbr.sss_radius = [rv, rv, rv];
+                }
+                if let Some(g) = sub.get("subsurfaceAnisotropy").and_then(|v| v.as_f32()) {
+                    pbr.sss_anisotropy = g.clamp(-0.9, 0.9);
+                }
+            }
             if ext.get("KHR_materials_unlit").is_some() { pbr.flags |= LOBE_UNLIT; }
         }
 
@@ -1253,6 +1684,18 @@ fn load_gltf_core_with_rig<'a>(
         }
         if let Some(color) = extras.and_then(|e| e.get("jolteon_transmission_color")).and_then(JVal::as_vec3) {
             pbr.transmission_color = color;
+        }
+        if let Some(w) = extras.and_then(|e| e.get("jolteon_sss_weight")).and_then(JVal::as_f32) {
+            pbr.sss_weight = w.clamp(0.0, 1.0);
+        }
+        if let Some(r) = extras.and_then(|e| e.get("jolteon_sss_radius")).and_then(JVal::as_vec3) {
+            pbr.sss_radius = [r[0].max(0.0), r[1].max(0.0), r[2].max(0.0)];
+        } else if let Some(r) = extras.and_then(|e| e.get("jolteon_sss_radius")).and_then(JVal::as_f32) {
+            let rv = r.max(0.0);
+            pbr.sss_radius = [rv, rv, rv];
+        }
+        if let Some(g) = extras.and_then(|e| e.get("jolteon_sss_anisotropy")).and_then(JVal::as_f32) {
+            pbr.sss_anisotropy = g.clamp(-0.9, 0.9);
         }
         let mut mat = Material::from_pbr(if mname.is_empty() { format!("mat_{mi}") } else { mname }, pbr);
         if let Some(src) = extras.and_then(|e| e.get("jolteon_shader")) {
@@ -1283,7 +1726,7 @@ fn load_gltf_core_with_rig<'a>(
 
     // 3. Parse meshes in parallel across CPU cores directly into Mesh buffers.
     let meshes_j = root.get("meshes").and_then(|v| v.as_arr()).unwrap_or(&[]);
-    let parse_one_mesh = |mi: usize| -> (Mesh, String) {
+    let parse_one_mesh = |mi: usize| -> Result<(Mesh, String, Option<MeshDeformData>), String> {
         let mj = &meshes_j[mi];
         let mname = mj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let mut mesh = Mesh {
@@ -1297,6 +1740,9 @@ fn load_gltf_core_with_rig<'a>(
         let mut has_any_uv = false;
         let mut has_any_tan = false;
         let mut has_any_color = false;
+        let mut has_any_skin = false;
+        let mut has_any_skin1 = false;
+        let mut max_morph_targets = 0usize;
         for prim in prims {
             if let Some(attrs) = prim.get("attributes") {
                 if let Some(pa) = attrs.get("POSITION").and_then(|v| v.as_usize()) {
@@ -1311,8 +1757,47 @@ fn load_gltf_core_with_rig<'a>(
                 if attrs.get("TEXCOORD_0").is_some() { has_any_uv = true; }
                 if attrs.get("TANGENT").is_some() { has_any_tan = true; }
                 if attrs.get("COLOR_0").is_some() { has_any_color = true; }
+                if attrs.get("JOINTS_0").is_some() || attrs.get("WEIGHTS_0").is_some() {
+                    has_any_skin = true;
+                }
+                if attrs.get("JOINTS_1").is_some() || attrs.get("WEIGHTS_1").is_some() {
+                    has_any_skin1 = true;
+                }
+            }
+            if let Some(targets) = prim.get("targets").and_then(JVal::as_arr) {
+                max_morph_targets = max_morph_targets.max(targets.len());
             }
         }
+        let is_deformable = has_any_skin || max_morph_targets > 0;
+        let mut deform = if is_deformable {
+            let mut d = MeshDeformData::default();
+            if max_morph_targets > 0 {
+                d.morph_targets = (0..max_morph_targets)
+                    .map(|_| MorphTargetDeltas {
+                        position_deltas: Vec::with_capacity(est_v),
+                        normal_deltas: Vec::with_capacity(est_v),
+                    })
+                    .collect();
+                d.default_weights = mj
+                    .get("weights")
+                    .and_then(JVal::as_arr)
+                    .map(|arr| arr.iter().map(|v| v.as_f32().unwrap_or(0.0)).collect())
+                    .unwrap_or_else(|| vec![0.0; max_morph_targets]);
+            }
+            Some(d)
+        } else {
+            None
+        };
+        let check_not_sparse = |acc_idx: usize, label: &str| -> Result<(), String> {
+            if let Some(acc) = accessors.get(acc_idx) {
+                if acc.get("sparse").is_some() {
+                    return Err(format!(
+                        "mesh {mi} ({mname}): sparse accessor {acc_idx} for {label} is unsupported"
+                    ));
+                }
+            }
+            Ok(())
+        };
         mesh.positions.reserve_exact(est_v);
         mesh.normals.reserve_exact(est_v);
         if has_any_uv { mesh.uvs.reserve_exact(est_v); }
@@ -1342,9 +1827,93 @@ fn load_gltf_core_with_rig<'a>(
         fn f32_le(s: &[u8], o: usize) -> f32 {
             f32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]])
         }
+        let read_joints = |acc_idx: usize, expected_v: usize, label: &str| -> Result<Vec<[u16; 4]>, String> {
+            check_not_sparse(acc_idx, label)?;
+            let acc = accessors.get(acc_idx).ok_or_else(|| format!("missing accessor {acc_idx} for {label}"))?;
+            let ct = acc.get("componentType").and_then(JVal::as_usize).unwrap_or(0);
+            let comp_bytes = match ct {
+                5121 => 1usize, // UNSIGNED_BYTE
+                5123 => 2usize, // UNSIGNED_SHORT
+                _ => return Err(format!("unsupported componentType {ct} for {label}")),
+            };
+            let (raw, count, stride, _) = fetch_accessor_raw(acc_idx, comp_bytes * 4)
+                .ok_or_else(|| format!("invalid buffer view for {label}"))?;
+            let bs: &[u8] = &raw;
+            let mut out = Vec::with_capacity(expected_v);
+            let lim = expected_v.min(count);
+            for v in 0..lim {
+                let p = v * stride;
+                if p + comp_bytes * 4 > bs.len() { break; }
+                let j = if ct == 5121 {
+                    [bs[p] as u16, bs[p + 1] as u16, bs[p + 2] as u16, bs[p + 3] as u16]
+                } else {
+                    [
+                        u16::from_le_bytes([bs[p], bs[p + 1]]),
+                        u16::from_le_bytes([bs[p + 2], bs[p + 3]]),
+                        u16::from_le_bytes([bs[p + 4], bs[p + 5]]),
+                        u16::from_le_bytes([bs[p + 6], bs[p + 7]]),
+                    ]
+                };
+                out.push(j);
+            }
+            out.resize(expected_v, [0; 4]);
+            Ok(out)
+        };
+        let read_weights = |acc_idx: usize, expected_v: usize, label: &str| -> Result<Vec<[f32; 4]>, String> {
+            check_not_sparse(acc_idx, label)?;
+            let acc = accessors.get(acc_idx).ok_or_else(|| format!("missing accessor {acc_idx} for {label}"))?;
+            let ct = acc.get("componentType").and_then(JVal::as_usize).unwrap_or(0);
+            let comp_bytes = match ct {
+                5126 => 4usize, // FLOAT
+                5123 => 2usize, // UNSIGNED_SHORT
+                5121 => 1usize, // UNSIGNED_BYTE
+                _ => return Err(format!("unsupported componentType {ct} for {label}")),
+            };
+            let (raw, count, stride, _) = fetch_accessor_raw(acc_idx, comp_bytes * 4)
+                .ok_or_else(|| format!("invalid buffer view for {label}"))?;
+            let bs: &[u8] = &raw;
+            let mut out = Vec::with_capacity(expected_v);
+            let lim = expected_v.min(count);
+            for v in 0..lim {
+                let p = v * stride;
+                if p + comp_bytes * 4 > bs.len() { break; }
+                let w = match ct {
+                    5126 => [
+                        f32_le(bs, p),
+                        f32_le(bs, p + 4),
+                        f32_le(bs, p + 8),
+                        f32_le(bs, p + 12),
+                    ],
+                    5123 => [
+                        u16::from_le_bytes([bs[p], bs[p + 1]]) as f32 / 65535.0,
+                        u16::from_le_bytes([bs[p + 2], bs[p + 3]]) as f32 / 65535.0,
+                        u16::from_le_bytes([bs[p + 4], bs[p + 5]]) as f32 / 65535.0,
+                        u16::from_le_bytes([bs[p + 6], bs[p + 7]]) as f32 / 65535.0,
+                    ],
+                    _ => [
+                        bs[p] as f32 / 255.0,
+                        bs[p + 1] as f32 / 255.0,
+                        bs[p + 2] as f32 / 255.0,
+                        bs[p + 3] as f32 / 255.0,
+                    ],
+                };
+                out.push(w);
+            }
+            out.resize(expected_v, [0.0; 4]);
+            Ok(out)
+        };
         for prim in prims {
             let Some(attrs) = prim.get("attributes") else { continue };
             let Some(pos_acc) = attrs.get("POSITION").and_then(|v| v.as_usize()) else { continue };
+            if is_deformable {
+                check_not_sparse(pos_acc, "POSITION")?;
+                if let Some(na) = attrs.get("NORMAL").and_then(JVal::as_usize) {
+                    check_not_sparse(na, "NORMAL")?;
+                }
+                if let Some(ta) = attrs.get("TANGENT").and_then(JVal::as_usize) {
+                    check_not_sparse(ta, "TANGENT")?;
+                }
+            }
             let Some((pos_bytes, v_count, pos_stride, _)) = fetch_accessor_raw(pos_acc, 12) else { continue };
             if v_count == 0 { continue; }
             let nrm_opt = attrs.get("NORMAL").and_then(|v| v.as_usize()).and_then(|a| fetch_accessor_raw(a, 12));
@@ -1379,6 +1948,98 @@ fn load_gltf_core_with_rig<'a>(
                 mesh.positions.push(Vec3::new(f32_le(ps, p), f32_le(ps, p + 4), f32_le(ps, p + 8)));
             }
             let added_v = mesh.positions.len() - base_v as usize;
+
+            if let Some(ref mut d) = deform {
+                // Collect morph target POSITION/NORMAL deltas aligned to `base_v..base_v + added_v`.
+                let prim_targets = prim.get("targets").and_then(JVal::as_arr).unwrap_or(&[]);
+                for ti in 0..max_morph_targets {
+                    let mt = &mut d.morph_targets[ti];
+                    mt.position_deltas.resize(base_v as usize, Vec3::ZERO);
+                    mt.normal_deltas.resize(base_v as usize, Vec3::ZERO);
+                    if let Some(tj) = prim_targets.get(ti) {
+                        if let Some(pa) = tj.get("POSITION").and_then(JVal::as_usize) {
+                            check_not_sparse(pa, "morph target POSITION")?;
+                            if let Some((raw, vc, st, _)) = fetch_accessor_raw(pa, 12) {
+                                let bs: &[u8] = &raw;
+                                let lim = added_v.min(vc);
+                                for v in 0..lim {
+                                    let p = v * st;
+                                    if p + 12 > bs.len() { break; }
+                                    mt.position_deltas.push(Vec3::new(
+                                        f32_le(bs, p),
+                                        f32_le(bs, p + 4),
+                                        f32_le(bs, p + 8),
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(na) = tj.get("NORMAL").and_then(JVal::as_usize) {
+                            check_not_sparse(na, "morph target NORMAL")?;
+                            if let Some((raw, vc, st, _)) = fetch_accessor_raw(na, 12) {
+                                let bs: &[u8] = &raw;
+                                let lim = added_v.min(vc);
+                                for v in 0..lim {
+                                    let p = v * st;
+                                    if p + 12 > bs.len() { break; }
+                                    mt.normal_deltas.push(Vec3::new(
+                                        f32_le(bs, p),
+                                        f32_le(bs, p + 4),
+                                        f32_le(bs, p + 8),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    mt.position_deltas.resize(mesh.positions.len(), Vec3::ZERO);
+                    mt.normal_deltas.resize(mesh.positions.len(), Vec3::ZERO);
+                }
+
+                // Collect JOINTS_0 / WEIGHTS_0 (and optional JOINTS_1 / WEIGHTS_1)
+                if has_any_skin {
+                    d.joints_0.resize(base_v as usize, [0; 4]);
+                    d.weights_0.resize(base_v as usize, [1.0, 0.0, 0.0, 0.0]);
+                    match (
+                        attrs.get("JOINTS_0").and_then(JVal::as_usize),
+                        attrs.get("WEIGHTS_0").and_then(JVal::as_usize),
+                    ) {
+                        (Some(ja), Some(wa)) => {
+                            d.joints_0.extend(read_joints(ja, added_v, "JOINTS_0")?);
+                            d.weights_0.extend(read_weights(wa, added_v, "WEIGHTS_0")?);
+                        }
+                        (None, None) => {
+                            d.joints_0.resize(mesh.positions.len(), [0; 4]);
+                            d.weights_0.resize(mesh.positions.len(), [1.0, 0.0, 0.0, 0.0]);
+                        }
+                        _ => {
+                            return Err(format!(
+                                "mesh {mi} ({mname}): primitive has mismatched JOINTS_0/WEIGHTS_0 attributes"
+                            ));
+                        }
+                    }
+                }
+                if has_any_skin1 {
+                    d.joints_1.resize(base_v as usize, [0; 4]);
+                    d.weights_1.resize(base_v as usize, [0.0; 4]);
+                    match (
+                        attrs.get("JOINTS_1").and_then(JVal::as_usize),
+                        attrs.get("WEIGHTS_1").and_then(JVal::as_usize),
+                    ) {
+                        (Some(ja), Some(wa)) => {
+                            d.joints_1.extend(read_joints(ja, added_v, "JOINTS_1")?);
+                            d.weights_1.extend(read_weights(wa, added_v, "WEIGHTS_1")?);
+                        }
+                        (None, None) => {
+                            d.joints_1.resize(mesh.positions.len(), [0; 4]);
+                            d.weights_1.resize(mesh.positions.len(), [0.0; 4]);
+                        }
+                        _ => {
+                            return Err(format!(
+                                "mesh {mi} ({mname}): primitive has mismatched JOINTS_1/WEIGHTS_1 attributes"
+                            ));
+                        }
+                    }
+                }
+            }
 
             if let Some((ref nb, nc, ns, _)) = nrm_opt {
                 let nbs: &[u8] = nb;
@@ -1548,28 +2209,37 @@ fn load_gltf_core_with_rig<'a>(
         if mesh.normals.len() != mesh.positions.len() { mesh.normals.clear(); }
         if mesh.tangents.len() != mesh.positions.len() { mesh.tangents.clear(); }
         if mesh.colors.len() != mesh.positions.len() { mesh.colors.clear(); }
-        (mesh, mname)
+        if let Some(ref mut d) = deform {
+            d.rest_positions = mesh.positions.clone();
+            d.rest_normals = mesh.normals.clone();
+            d.rest_tangents = mesh.tangents.clone();
+        }
+        Ok((mesh, mname, deform))
     };
 
-    let parsed_meshes: Vec<(Mesh, String)> = if meshes_j.len() <= 1 {
+    let parsed_meshes_res: Vec<Result<(Mesh, String, Option<MeshDeformData>), String>> = if meshes_j.len() <= 1 {
         (0..meshes_j.len()).map(parse_one_mesh).collect()
     } else {
-        let mut out: Vec<Option<(Mesh, String)>> = (0..meshes_j.len()).map(|_| None).collect();
+        let mut out: Vec<Option<Result<(Mesh, String, Option<MeshDeformData>), String>>> =
+            (0..meshes_j.len()).map(|_| None).collect();
         let out_ptr = out.as_mut_ptr() as usize;
         crate::sampler::parallel_for_chunks(meshes_j.len(), |mi| {
             let item = parse_one_mesh(mi);
             // SAFETY: Each index `mi` writes exclusively to `out[mi]`.
             unsafe {
-                *(out_ptr as *mut Option<(Mesh, String)>).add(mi) = Some(item);
+                *(out_ptr as *mut Option<Result<(Mesh, String, Option<MeshDeformData>), String>>).add(mi) = Some(item);
             }
         });
         out.into_iter().flatten().collect()
     };
 
-    let mut mesh_scene_ids: Vec<(usize, String)> = Vec::with_capacity(parsed_meshes.len());
-    for (mesh, mname) in parsed_meshes {
+    let mut mesh_scene_ids: Vec<(usize, String)> = Vec::with_capacity(parsed_meshes_res.len());
+    let mut mesh_deforms: Vec<Option<MeshDeformData>> = Vec::with_capacity(parsed_meshes_res.len());
+    for item in parsed_meshes_res {
+        let (mesh, mname, deform) = item?;
         let s_idx = scene.add_mesh(mesh);
         mesh_scene_ids.push((s_idx, mname));
+        mesh_deforms.push(deform);
     }
 
     // 4. Traverse glTF node hierarchy applying Y-up -> Z-up root transform
@@ -1968,7 +2638,124 @@ fn load_gltf_core_with_rig<'a>(
         }
     }
 
-    // 6. Build rigid animation rig (node TRS + animation clips) for in-memory pose evaluation.
+    // 6. Build animation rig (node TRS, skins, morph/skin deformers, animation clips).
+    let mut rig_skins: Vec<GlbSkin> = Vec::new();
+    for (si, sj) in root.get("skins").and_then(JVal::as_arr).unwrap_or(&[]).iter().enumerate() {
+        let joints: Vec<usize> = sj
+            .get("joints")
+            .and_then(JVal::as_arr)
+            .map(|arr| arr.iter().filter_map(JVal::as_usize).collect())
+            .unwrap_or_default();
+        let mut inverse_bind_matrices = Vec::with_capacity(joints.len());
+        if let Some(ibm_acc) = sj.get("inverseBindMatrices").and_then(JVal::as_usize) {
+            if let Some(acc) = accessors.get(ibm_acc) {
+                if acc.get("sparse").is_some() {
+                    return Err(format!("skin {si}: sparse inverseBindMatrices accessor is unsupported"));
+                }
+            }
+            let (raw, vc, st, ct) = fetch_accessor_raw(ibm_acc, 64)
+                .ok_or_else(|| format!("skin {si}: invalid inverseBindMatrices accessor {ibm_acc}"))?;
+            if ct != 5126 || vc < joints.len() {
+                return Err(format!(
+                    "skin {si}: inverseBindMatrices accessor {ibm_acc} expected {} f32 MAT4s, got {vc} (ct={ct})",
+                    joints.len()
+                ));
+            }
+            let bs: &[u8] = &raw;
+            for j in 0..joints.len() {
+                let p = j * st;
+                let mut cols = [[0.0f32; 4]; 4];
+                for c in 0..4 {
+                    for r in 0..4 {
+                        let o = p + (c * 4 + r) * 4;
+                        cols[c][r] = f32::from_le_bytes([bs[o], bs[o + 1], bs[o + 2], bs[o + 3]]);
+                    }
+                }
+                inverse_bind_matrices.push(Mat4 { cols });
+            }
+        } else {
+            inverse_bind_matrices.resize(joints.len(), Mat4::IDENTITY);
+        }
+        rig_skins.push(GlbSkin {
+            joints,
+            inverse_bind_matrices,
+        });
+    }
+
+    let mut rig_deform_data: Vec<MeshDeformData> = Vec::new();
+    let mut mesh_to_deform_data_idx: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut rig_deformers: Vec<GlbDeformer> = Vec::new();
+    let mut node_morph_target_counts: Vec<usize> = vec![0; nodes.len()];
+    for (ni, node) in nodes.iter().enumerate() {
+        let Some(mi) = node.get("mesh").and_then(JVal::as_usize) else {
+            continue;
+        };
+        let skin_idx = node.get("skin").and_then(JVal::as_usize);
+        // Resolve shared MeshDeformData FIRST (before consuming `mesh_deforms[mi]`) so multiple
+        // nodes instancing the same deformable mesh never error or skip deformation.
+        let existing_idx = mesh_to_deform_data_idx.get(&mi).copied();
+        let has_deform = existing_idx.is_some()
+            || mesh_deforms.get(mi).and_then(Option::as_ref).is_some();
+        let num_targets = if let Some(idx) = existing_idx {
+            rig_deform_data[idx].morph_targets.len()
+        } else {
+            mesh_deforms
+                .get(mi)
+                .and_then(Option::as_ref)
+                .map(|d| d.morph_targets.len())
+                .unwrap_or(0)
+        };
+        node_morph_target_counts[ni] = num_targets;
+        if skin_idx.is_none() && num_targets == 0 {
+            continue;
+        }
+        if !has_deform {
+            return Err(format!(
+                "node {ni} references skin {skin_idx:?} on mesh {mi} without JOINTS_0/WEIGHTS_0"
+            ));
+        }
+        let deform_data_idx = if let Some(idx) = existing_idx {
+            idx
+        } else {
+            let d = mesh_deforms[mi].take().unwrap();
+            let idx = rig_deform_data.len();
+            rig_deform_data.push(d);
+            mesh_to_deform_data_idx.insert(mi, idx);
+            idx
+        };
+        if let Some(si) = skin_idx {
+            if si >= rig_skins.len() {
+                return Err(format!("node {ni} references out-of-range skin {si}"));
+            }
+            if rig_deform_data[deform_data_idx].joints_0.is_empty() {
+                return Err(format!(
+                    "node {ni} references skin {si} on mesh {mi} without JOINTS_0/WEIGHTS_0"
+                ));
+            }
+        }
+        let mut rest_weights = node
+            .get("weights")
+            .and_then(JVal::as_arr)
+            .map(|arr| arr.iter().map(|v| v.as_f32().unwrap_or(0.0)).collect::<Vec<f32>>())
+            .unwrap_or_else(|| rig_deform_data[deform_data_idx].default_weights.clone());
+        rest_weights.resize(num_targets, 0.0);
+
+        for &oi in &node_objs[ni] {
+            let base_mesh_idx = scene.objects[oi].mesh_idx;
+            let cloned_mesh = (*scene.meshes[base_mesh_idx]).clone();
+            let dedicated_mesh_idx = scene.add_mesh(cloned_mesh);
+            scene.objects[oi].mesh_idx = dedicated_mesh_idx;
+            rig_deformers.push(GlbDeformer {
+                node_idx: ni,
+                obj_idx: oi,
+                mesh_idx: dedicated_mesh_idx,
+                skin_idx,
+                deform_data_idx,
+                rest_weights: rest_weights.clone(),
+            });
+        }
+    }
+
     let rig_nodes: Vec<GlbRigNode> = nodes
         .iter()
         .enumerate()
@@ -2029,16 +2816,21 @@ fn load_gltf_core_with_rig<'a>(
         let samplers = anim.get("samplers").and_then(|v| v.as_arr()).unwrap_or(&[]);
         let channels = anim.get("channels").and_then(|v| v.as_arr()).unwrap_or(&[]);
         let mut tracks = Vec::new();
+        let mut morph_tracks = Vec::new();
         let mut duration_s = 0.0f32;
         for ch in channels {
             let Some(target) = ch.get("target") else { continue };
-            let Some(node) = target.get("node").and_then(JVal::as_usize) else { continue };
-            let path = match target.get("path").and_then(JVal::as_str) {
-                Some("translation") => GlbTrackPath::Translation,
-                Some("rotation") => GlbTrackPath::Rotation,
-                Some("scale") => GlbTrackPath::Scale,
-                _ => continue,
+            let Some(node) = target.get("node").and_then(JVal::as_usize) else {
+                if let Some(p) = target.get("path").and_then(JVal::as_str) {
+                    if p == "pointer" {
+                        return Err(format!(
+                            "clip '{cname}': unsupported KHR_animation_pointer channel without node target"
+                        ));
+                    }
+                }
+                continue;
             };
+            let path_str = target.get("path").and_then(JVal::as_str).unwrap_or("");
             let Some(si) = ch.get("sampler").and_then(JVal::as_usize) else { continue };
             let Some(samp) = samplers.get(si) else { continue };
             let Some(in_acc) = samp.get("input").and_then(JVal::as_usize) else { continue };
@@ -2059,6 +2851,58 @@ fn load_gltf_core_with_rig<'a>(
                 duration_s = duration_s.max(t);
                 times.push(t);
             }
+            if path_str == "weights" {
+                let num_targets = node_morph_target_counts.get(node).copied().unwrap_or(0);
+                if num_targets == 0 {
+                    return Err(format!(
+                        "clip '{cname}': weights channel targets node {node} which has no morph targets"
+                    ));
+                }
+                let Some((vb, vc, vs, v_ct)) = fetch_accessor_raw(out_acc, 4) else {
+                    return Err(format!("clip '{cname}': invalid morph weights output accessor {out_acc}"));
+                };
+                if v_ct != 5126 {
+                    return Err(format!(
+                        "clip '{cname}': unsupported morph weights componentType {v_ct} (expected FLOAT 5126)"
+                    ));
+                }
+                let expected = if interp == GlbInterp::CubicSpline {
+                    times.len() * 3 * num_targets
+                } else {
+                    times.len() * num_targets
+                };
+                if vc < expected {
+                    return Err(format!(
+                        "clip '{cname}': morph weights accessor {out_acc} has {vc} floats, expected {expected}"
+                    ));
+                }
+                let mut values = Vec::with_capacity(expected);
+                for k in 0..expected {
+                    let p = k * vs;
+                    if p + 4 > vb.len() { break; }
+                    values.push(read_f32(&vb, p));
+                }
+                if values.len() == expected {
+                    morph_tracks.push(GlbMorphTrack {
+                        node,
+                        num_targets,
+                        interp,
+                        times,
+                        values,
+                    });
+                }
+                continue;
+            }
+            let path = match path_str {
+                "translation" => GlbTrackPath::Translation,
+                "rotation" => GlbTrackPath::Rotation,
+                "scale" => GlbTrackPath::Scale,
+                other => {
+                    return Err(format!(
+                        "clip '{cname}': unsupported glTF animation target path '{other}' on node {node}"
+                    ));
+                }
+            };
             let comps = if path == GlbTrackPath::Rotation { 4usize } else { 3usize };
             let Some((vb, vc, vs, v_ct)) = fetch_accessor_raw(out_acc, comps * 4) else { continue };
             if v_ct != 5126 { continue; }
@@ -2078,7 +2922,7 @@ fn load_gltf_core_with_rig<'a>(
                 tracks.push(GlbTrack { node, path, interp, times, values });
             }
         }
-        rig_clips.push(GlbClip { name: cname, duration_s, tracks });
+        rig_clips.push(GlbClip { name: cname, duration_s, tracks, morph_tracks });
     }
 
     let mut actor_nodes: BTreeMap<String, usize> = BTreeMap::new();
@@ -2120,10 +2964,16 @@ fn load_gltf_core_with_rig<'a>(
         roots: rig_roots,
         clips: rig_clips,
         lights: rig_lights,
+        skins: rig_skins,
+        deform_data: rig_deform_data,
+        deformers: rig_deformers,
         actor_nodes,
         actor_pivots,
         actor_scene_objs,
     };
+    if rig.has_deformers() {
+        rig.apply_pose(scene, None)?;
+    }
 
     Ok((created_objs, rig))
 }
@@ -2399,4 +3249,17 @@ fn remap_blender_equirect(mut tex: Texture2D) -> Texture2D {
     }
     tex.rgba32f = std::sync::Arc::new(remapped);
     tex
+}
+
+/// Load a binary Cem Yuksel `.hair` curve groom as a micro-fiber cylinder mesh with Chiang hair material.
+pub fn load_yuksel_hair(scene: &mut Scene, bytes: &[u8], alias: &str) -> Result<Vec<usize>, String> {
+    let groom = jolteon_ir::HairGroom::from_yuksel_hair(bytes, alias, 0.0005)?;
+    let mat_idx = scene.add_material(Material::preset("hair_brunette"));
+    let mesh = groom.to_mesh(mat_idx, 3);
+    let mesh_idx = scene.add_mesh(mesh);
+    let oid = (scene.objects.len() + 1) as u32;
+    let mut obj = SceneObject::new(oid, alias, mesh_idx);
+    obj.material_override = Some(mat_idx);
+    let idx = scene.add_object(obj);
+    Ok(vec![idx])
 }

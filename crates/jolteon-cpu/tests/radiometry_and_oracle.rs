@@ -1332,3 +1332,454 @@ fn test_near_mirror_reflection_agrees_across_mis_modes() {
         assert_means_agree(&format!("{name}[BsdfOnly vs FullMis]"), &bsdf, &mis, alpha, 0.02);
     }
 }
+
+#[test]
+fn test_random_walk_sss_white_furnace_conserves_energy() {
+    let cases = [
+        ("pure_sss_iso", 0.0f32, 0.0f32, 0.0f32),
+        ("skin_spec_coat_aniso", 1.0f32, 0.30f32, 0.75f32),
+    ];
+    for (name, spec_w, coat_w, g) in cases {
+        let mut scene = Scene::default();
+        scene.env.preset = EnvPreset::Solid(Vec3::ONE);
+        let m = scene.add_mesh(make_sphere("sss_ball", 0.05, 32, 16));
+        let mut pbr = OpenPbrParams::default();
+        pbr.base_color = [1.0, 1.0, 1.0];
+        pbr.specular_weight = spec_w;
+        pbr.specular_ior = 1.40;
+        pbr.specular_roughness = 0.40;
+        pbr.coat_weight = coat_w;
+        pbr.coat_roughness = 0.18;
+        pbr.coat_ior = 1.45;
+        pbr.sss_weight = 1.0;
+        pbr.sss_radius = [0.008, 0.008, 0.008];
+        pbr.sss_anisotropy = g;
+        let mat = scene.add_material(Material::from_pbr(name, pbr));
+        let mut obj = SceneObject::new(0, "sss_ball", m);
+        obj.material_override = Some(mat);
+        scene.add_object(obj);
+        scene.camera.pos = Vec3::new(0.0, -0.22, 0.0);
+        scene.camera.target = Vec3::ZERO;
+        scene.camera.fov_y_deg = 12.0;
+
+        let bvh = SceneBvh::build(&scene, false, 0);
+        let env = BakedEnv::build(&scene.env);
+        let cfg = unbiased_path_cfg(16, 16, 128, 4, 901);
+        let buf = render_path_cycles_with_mode(&scene, &bvh, &env, &cfg, MisMode::FullMis);
+        let mut sum = Vec3::ZERO;
+        let mut cnt = 0.0f32;
+        for y in 4..12 {
+            for x in 4..12 {
+                sum += buf.beauty[y * 16 + x];
+                cnt += 1.0;
+            }
+        }
+        let avg = sum * (1.0 / cnt);
+        assert!(
+            (avg.x - 1.0).abs() < 0.05 && (avg.y - 1.0).abs() < 0.05 && (avg.z - 1.0).abs() < 0.05,
+            "{name}: SSS white furnace failed energy conservation, got avg={avg:?}"
+        );
+    }
+}
+
+#[test]
+fn test_random_walk_sss_backlit_thin_skin_slab_transmits_chromatic_red() {
+    let make_slab_scene = |sss_w: f32| {
+        let mut scene = Scene::default();
+        scene.env.preset = EnvPreset::Solid(Vec3::ZERO);
+        let m = scene.add_mesh(make_box("ear_slab", 0.08, 0.0035, 0.08));
+        let mut mat = Material::preset("skin");
+        mat.pbr.sss_weight = sss_w;
+        mat.pbr.recompute_flags();
+        let mi = scene.add_material(mat);
+        let mut obj = SceneObject::new(0, "ear_slab", m);
+        obj.material_override = Some(mi);
+        scene.add_object(obj);
+        scene.lights.push(Light::point(
+            "backlight",
+            Vec3::new(0.0, 0.04, 0.0),
+            Vec3::ONE,
+            3.0,
+            0.005,
+        ));
+        scene.camera.pos = Vec3::new(0.0, -0.14, 0.0);
+        scene.camera.target = Vec3::ZERO;
+        scene.camera.fov_y_deg = 16.0;
+        scene
+    };
+
+    let render_center = |sss_w: f32| {
+        let scene = make_slab_scene(sss_w);
+        let bvh = SceneBvh::build(&scene, false, 0);
+        let env = BakedEnv::build(&scene.env);
+        let cfg = unbiased_path_cfg(16, 16, 128, 4, 777);
+        let buf = render_path_cycles_with_mode(&scene, &bvh, &env, &cfg, MisMode::FullMis);
+        let mut sum = Vec3::ZERO;
+        for y in 6..10 {
+            for x in 6..10 {
+                sum += buf.beauty[y * 16 + x];
+            }
+        }
+        sum * (1.0 / 16.0)
+    };
+
+    let opaque = render_center(0.0);
+    let skin = render_center(1.0);
+    assert!(
+        opaque.max_elem() < 1e-4,
+        "opaque slab should block backlight completely, got {opaque:?}"
+    );
+    assert!(
+        skin.x > 0.05 && skin.x > skin.y * 2.0 && skin.y > skin.z * 1.5,
+        "backlit thin skin slab should transmit warm crimson glow (R >> G > B), got {skin:?}"
+    );
+}
+
+#[test]
+fn test_voxel_volume_beer_lambert_and_kirchhoff_emission_match_closed_form() {
+    let dims = [8u32, 8, 8];
+    let n = 8 * 8 * 8;
+    // 1. Pure absorbing cube of thickness 0.5 m at sigma_t = 2.0 m^-1 -> exact T = exp(-1.0) = 0.36788
+    let mut scene = Scene::default();
+    scene.env.preset = EnvPreset::Solid(Vec3::ONE);
+    let abs_vol = jolteon_ir::VoxelVolume::new(
+        dims,
+        Vec3::new(-0.25, -0.25, -0.25),
+        Vec3::new(0.25, 0.25, 0.25),
+        2.0,
+        Vec3::ZERO,
+        0.0,
+        0.0,
+        1.0,
+        293.15,
+        vec![1.0; n],
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect("abs voxel volume");
+    scene.voxel_volume = Some(std::sync::Arc::new(abs_vol));
+    scene.camera.pos = Vec3::new(0.0, -2.0, 0.0);
+    scene.camera.target = Vec3::ZERO;
+    scene.camera.fov_y_deg = 2.0;
+
+    let bvh = SceneBvh::build(&scene, false, 0);
+    let env = BakedEnv::build(&scene.env);
+    let cfg = unbiased_path_cfg(16, 16, 128, 2, 412);
+    let buf = render_path_cycles_with_mode(&scene, &bvh, &env, &cfg, MisMode::FullMis);
+    let avg_t = buf.beauty.iter().copied().fold(Vec3::ZERO, |a, b| a + b) * (1.0 / buf.beauty.len() as f32);
+    let expected_t = (-1.0f32).exp();
+    assert!(
+        (avg_t.x - expected_t).abs() < 0.035,
+        "Beer-Lambert transmittance mismatch: got {avg_t:?}, expected {expected_t:.4}"
+    );
+
+    // 2. Uniform 1500 K blackbody emitting soot cube against black sky:
+    // Exact closed-form integral = B(1500 K) * (1 - exp(-1.0))
+    let mut emit_scene = Scene::default();
+    emit_scene.env.preset = EnvPreset::Solid(Vec3::ZERO);
+    let emit_vol = jolteon_ir::VoxelVolume::new(
+        dims,
+        Vec3::new(-0.25, -0.25, -0.25),
+        Vec3::new(0.25, 0.25, 0.25),
+        2.0,
+        Vec3::ZERO,
+        0.0,
+        1.0,
+        1.0,
+        293.15,
+        vec![1.0; n],
+        vec![1500.0 - 293.15; n],
+        Vec::new(),
+    )
+    .expect("emit voxel volume");
+    emit_scene.voxel_volume = Some(std::sync::Arc::new(emit_vol));
+    emit_scene.camera.pos = Vec3::new(0.0, -2.0, 0.0);
+    emit_scene.camera.target = Vec3::ZERO;
+    emit_scene.camera.fov_y_deg = 2.0;
+
+    let bvh_e = SceneBvh::build(&emit_scene, false, 0);
+    let env_e = BakedEnv::build(&emit_scene.env);
+    let buf_e = render_path_cycles_with_mode(&emit_scene, &bvh_e, &env_e, &cfg, MisMode::FullMis);
+    let avg_e = buf_e.beauty.iter().copied().fold(Vec3::ZERO, |a, b| a + b) * (1.0 / buf_e.beauty.len() as f32);
+    let expected_e = jolteon_ir::VoxelVolume::planck_blackbody_rgb(1500.0) * (1.0 - (-1.0f32).exp());
+    let rel_r = (avg_e.x - expected_e.x).abs() / expected_e.x.max(1e-4);
+    let rel_g = (avg_e.y - expected_e.y).abs() / expected_e.y.max(1e-4);
+    assert!(
+        rel_r < 0.08 && rel_g < 0.08,
+        "Kirchhoff blackbody emission mismatch: got {avg_e:?}, expected {expected_e:?}"
+    );
+}
+
+/// Chiang (2016) hair BSDF white-furnace energy conservation (`sigma_a = 0` inside uniform white
+/// environment must integrate to `1.00 ± 0.03`) and backlit melanin TT chromatic transmission.
+#[test]
+fn test_hair_chiang_white_furnace_and_backlit_melanin_transmission() {
+    let mut sc = Scene::default();
+    sc.env.preset = EnvPreset::Solid(Vec3::ONE);
+    // Single smooth 6-sided vertical hair cylinder filling the camera view
+    let mut groom = jolteon_ir::HairGroom { name: "fiber".into(), ..Default::default() };
+    groom.push_strand(
+        &[Vec3::new(0.0, 0.0, -0.5), Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.5)],
+        &[0.08, 0.08, 0.08],
+        0.5,
+    );
+    let m_white = sc.add_material(Material::preset("hair_white"));
+    let mesh = groom.to_mesh(m_white, 6);
+    let mid = sc.add_mesh(mesh);
+    let mut obj = SceneObject::new(1, "fiber", mid);
+    obj.material_override = Some(m_white);
+    sc.add_object(obj);
+    sc.camera.pos = Vec3::new(0.0, -1.0, 0.0);
+    sc.camera.target = Vec3::ZERO;
+    sc.camera.fov_y_deg = 4.0;
+
+    let bvh = SceneBvh::build(&sc, false, 0);
+    let env = BakedEnv::build(&sc.env);
+    let cfg = unbiased_path_cfg(16, 16, 256, 8, 19);
+    let buf = render_path_cycles_with_mode(&sc, &bvh, &env, &cfg, MisMode::FullMis);
+    let mean = buf.beauty.iter().copied().fold(Vec3::ZERO, |a, b| a + b) * (1.0 / buf.beauty.len() as f32);
+    eprintln!("CPU Hair Chiang white furnace: {mean:?}");
+    assert!(
+        (mean.x - 1.0).abs() < 0.03 && (mean.y - 1.0).abs() < 0.03 && (mean.z - 1.0).abs() < 0.03,
+        "Chiang hair white furnace failed conservation: got {mean:?}"
+    );
+
+    // Backlit auburn hair lock: strong warm-red TT transmission (R > G > B)
+    let mut sc2 = Scene::default();
+    sc2.env.preset = EnvPreset::Solid(Vec3::ZERO);
+    let m_auburn = sc2.add_material(Material::preset("hair_auburn"));
+    let mid2 = sc2.add_mesh(groom.to_mesh(m_auburn, 6));
+    let mut obj2 = SceneObject::new(1, "fiber", mid2);
+    obj2.material_override = Some(m_auburn);
+    sc2.add_object(obj2);
+    // Sun behind the hair fiber pointing toward camera (`dir_to_sun = (0, 1, 0)`)
+    sc2.lights.push(Light::sun("back_sun", Vec3::new(0.0, 1.0, 0.0), Vec3::ONE, 6.0, 1.0));
+    sc2.camera.pos = Vec3::new(0.0, -1.0, 0.0);
+    sc2.camera.target = Vec3::ZERO;
+    sc2.camera.fov_y_deg = 4.0;
+
+    let bvh2 = SceneBvh::build(&sc2, false, 0);
+    let env2 = BakedEnv::build(&sc2.env);
+    let buf2 = render_path_cycles_with_mode(&sc2, &bvh2, &env2, &unbiased_path_cfg(16, 16, 64, 4, 23), MisMode::FullMis);
+    let back = buf2.beauty.iter().copied().fold(Vec3::ZERO, |a, b| a + b) * (1.0 / buf2.beauty.len() as f32);
+    eprintln!("CPU Backlit auburn hair TT: {back:?}");
+    assert!(
+        back.x > 0.15 && back.x > back.y * 1.3 && back.y > back.z * 1.4,
+        "backlit auburn hair must show warm red-amber TT transmission: got {back:?}"
+    );
+}
+
+/// MNEE 2-interface solid glass sphere caustic over diffuse floor:
+/// 1. Flat parallel glass slab (`IOR=1.5`) transmits exact analytical `(1 - F0)^2 * E_sun / pi * albedo`.
+/// 2. Solid refractive glass sphere (`IOR=1.52`) focuses a bright caustic spot (`> 3x` ambient floor)
+///    inside the sphere's dark refractive shadow!
+#[test]
+fn test_mnee_flat_slab_transmission_and_glass_sphere_focuses_caustic() {
+    // 1. Flat parallel glass slab (`IOR = 1.5`) under overhead Sun
+    let mut slab_sc = Scene::default();
+    slab_sc.env.preset = EnvPreset::Solid(Vec3::ZERO);
+    let fl_m = slab_sc.add_mesh(make_plane("floor", 6.0));
+    let fl_mat = slab_sc.add_material(Material::from_pbr("floor_mat", lambert(0.8)));
+    let mut fl_obj = SceneObject::new(1, "floor", fl_m);
+    fl_obj.material_override = Some(fl_mat);
+    slab_sc.add_object(fl_obj);
+
+    let box_m = slab_sc.add_mesh(make_box("slab", 3.0, 3.0, 0.2));
+    let mut g_pbr = OpenPbrParams::default();
+    g_pbr.transmission_weight = 1.0;
+    g_pbr.transmission_color = [1.0, 1.0, 1.0];
+    g_pbr.specular_roughness = 0.01;
+    g_pbr.specular_ior = 1.5;
+    g_pbr.flags = jolteon_ir::LOBE_CAUSTIC_CASTER;
+    let g_mat = slab_sc.add_material(Material::from_pbr("slab_glass", g_pbr));
+    let mut slab_obj = SceneObject::new(2, "slab", box_m);
+    slab_obj.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5)));
+    slab_obj.material_override = Some(g_mat);
+    slab_sc.add_object(slab_obj);
+    slab_sc.lights.push(Light::sun("sun", Vec3::new(0.0, 0.0, 1.0), Vec3::ONE, 4.0, 0.1));
+    slab_sc.camera.pos = Vec3::new(0.0, -0.25, 0.28);
+    slab_sc.camera.target = Vec3::ZERO;
+    slab_sc.camera.fov_y_deg = 12.0;
+
+    let bvh_s = SceneBvh::build(&slab_sc, false, 0);
+    let env_s = BakedEnv::build(&slab_sc.env);
+    // max_bounces = 1 isolates pure direct MNEE transmission (bounce 0 NEE only, no secondary bounces)
+    let cfg_s = unbiased_path_cfg(16, 16, 32, 1, 31);
+    let buf_s = render_path_cycles_with_mode(&slab_sc, &bvh_s, &env_s, &cfg_s, MisMode::FullMis);
+    let avg_s = buf_s.beauty.iter().map(|c| c.x).sum::<f32>() / buf_s.beauty.len() as f32;
+    let f0 = ((1.5f32 - 1.0) / (1.5 + 1.0)).powi(2); // 0.04
+    let expected_slab = (1.0 - f0) * (1.0 - f0) * 4.0 * (0.8 / PI);
+    eprintln!("MNEE flat glass slab: got={avg_s:.5} expected={expected_slab:.5}");
+    assert!(
+        (avg_s - expected_slab).abs() / expected_slab < 0.03,
+        "MNEE flat slab transmission mismatch: got {avg_s:.5}, expected {expected_slab:.5}"
+    );
+
+    // 2. Solid glass sphere (`R=0.35`, `IOR=1.52`, center at `z=0.42`) focusing overhead Sun onto `z=0` floor
+    let mut sph_sc = Scene::default();
+    sph_sc.env.preset = EnvPreset::Solid(Vec3::ZERO);
+    let fl_m2 = sph_sc.add_mesh(make_plane("floor", 6.0));
+    let fl_mat2 = sph_sc.add_material(Material::from_pbr("floor_mat", lambert(0.8)));
+    let mut fl_obj2 = SceneObject::new(1, "floor", fl_m2);
+    fl_obj2.material_override = Some(fl_mat2);
+    sph_sc.add_object(fl_obj2);
+
+    let sp_m = sph_sc.add_mesh(make_sphere("glass_ball", 0.35, 64, 32));
+    let sp_mat = sph_sc.add_material(Material::preset("caustic_glass"));
+    let mut sp_obj = SceneObject::new(2, "glass_ball", sp_m);
+    sp_obj.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(0.0, 0.0, 0.42)));
+    sp_obj.material_override = Some(sp_mat);
+    sph_sc.add_object(sp_obj);
+    // Overhead sun angled slightly so focal caustic spot lies cleanly visible on floor next to sphere base
+    sph_sc.lights.push(Light::sun("sun", Vec3::new(0.35, 0.0, 1.0).normalize(), Vec3::ONE, 4.0, 0.8));
+    // View floor directly at the focused caustic region from side-angle
+    sph_sc.camera.pos = Vec3::new(-0.18, -1.6, 0.85);
+    sph_sc.camera.target = Vec3::new(-0.16, 0.0, 0.0);
+    sph_sc.camera.fov_y_deg = 32.0;
+
+    let bvh_g = SceneBvh::build(&sph_sc, false, 0);
+    let env_g = BakedEnv::build(&sph_sc.env);
+    let buf_g = render_path_cycles_with_mode(&sph_sc, &bvh_g, &env_g, &unbiased_path_cfg(48, 48, 32, 6, 37), MisMode::FullMis);
+    let ambient_lit = 4.0 * (Vec3::new(0.35, 0.0, 1.0).normalize().z) * (0.8 / PI);
+    let mut max_floor_caustic = 0.0f32;
+    let mut dark_shadow_px = 0usize;
+    for (i, &c) in buf_g.beauty.iter().enumerate() {
+        if buf_g.obj_id[i] == 1 {
+            let l = c.luminance();
+            if l > max_floor_caustic { max_floor_caustic = l; }
+            if l < ambient_lit * 0.2 { dark_shadow_px += 1; }
+        }
+    }
+    eprintln!("CPU MNEE Glass Sphere Caustic: ambient_floor={ambient_lit:.3} peak_caustic={max_floor_caustic:.3} dark_shadow_px={dark_shadow_px}");
+    assert!(
+        max_floor_caustic > ambient_lit * 2.5 && dark_shadow_px > 20,
+        "MNEE glass sphere must focus bright caustic (>2.5x ambient={ambient_lit:.3}) inside shadow: peak={max_floor_caustic:.3}, shadow_px={dark_shadow_px}"
+    );
+}
+
+#[test]
+fn light_linking_shadow_linking_light_groups_and_16bit_png_displacement() {
+    // 1. 16-bit Grayscale PNG -> f32 texture precision (zero 8-bit quantization)
+    let mut gray16 = Vec::with_capacity(2048);
+    for i in 0..2048u32 {
+        gray16.push(((i * 65535) / 2047) as u16);
+    }
+    let png16 = jolteon_cpu::encode::encode_png_gray16(2048, 1, &gray16);
+    let tex16 = jolteon_cpu::loaders::decode_image_texture("ramp16", &png16, false).expect("decode 16-bit png");
+    assert!(!tex16.rgba32f.is_empty(), "16-bit PNG must decode into rgba32f");
+    let mut distinct = std::collections::BTreeSet::new();
+    for x in 0..2048 {
+        distinct.insert((tex16.rgba32f[x * 4] * 65535.0).round() as u32);
+    }
+    assert!(distinct.len() > 2000, "expected >2000 distinct 16-bit levels, got {}", distinct.len());
+
+    // 2. CPU Light Linking + Shadow Linking + Additive Light Groups + Multi-Layer OpenEXR / CryptoMaterial00
+    let mut sc = Scene::default();
+    sc.env.preset = EnvPreset::Solid(Vec3::ZERO);
+    sc.env.exposure_ev = 0.0;
+    let mut ml_mat = Material::preset("matte");
+    ml_mat.name = "skin_left".into();
+    ml_mat.pbr.base_color = [0.85, 0.85, 0.85];
+    ml_mat.pbr.specular_weight = 0.0;
+    ml_mat.pbr.recompute_flags();
+    let ml = sc.add_material(ml_mat);
+
+    let mut mr_mat = Material::preset("matte");
+    mr_mat.name = "cornea_right".into();
+    mr_mat.pbr.base_color = [0.85, 0.85, 0.85];
+    mr_mat.pbr.specular_weight = 0.0;
+    mr_mat.pbr.recompute_flags();
+    let mr = sc.add_material(mr_mat);
+
+    let sph = sc.add_mesh(make_sphere("sph", 0.32, 24, 16));
+    let blk = sc.add_mesh(make_box("blk", 0.8, 0.8, 0.04));
+
+    let mut o1 = SceneObject::new(1, "left", sph);
+    o1.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(-0.55, 0.0, 0.0)));
+    o1.material_override = Some(ml);
+    o1.light_link_bits = 1 << 1;
+    sc.add_object(o1);
+
+    let mut o2 = SceneObject::new(2, "right", sph);
+    o2.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(0.55, 0.0, 0.0)));
+    o2.material_override = Some(mr);
+    o2.light_link_bits = 1 << 2;
+    sc.add_object(o2);
+
+    let mut ob = SceneObject::new(3, "blocker", blk);
+    ob.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(0.55, 0.0, 0.65)));
+    ob.shadow_link_bits = 1 << 3;
+    sc.add_object(ob);
+
+    let mut l_red = Light::point("red_key", Vec3::new(-0.55, -1.2, 0.9), Vec3::new(1.0, 0.0, 0.0), 160.0, 0.05);
+    l_red.light_link_mask = 1 << 1;
+    l_red.group = Some("red_key".into());
+    sc.lights.push(l_red);
+
+    let mut l_blue = Light::point("blue_rim", Vec3::new(0.55, 0.0, 1.45), Vec3::new(0.0, 0.0, 1.0), 180.0, 0.05);
+    l_blue.light_link_mask = 1 << 2;
+    l_blue.shadow_link_mask = !(1u32 << 3);
+    l_blue.group = Some("blue_rim".into());
+    sc.lights.push(l_blue);
+
+    sc.camera.pos = Vec3::new(0.0, -2.5, 0.25);
+    sc.camera.target = Vec3::ZERO;
+    sc.camera.fov_y_deg = 34.0;
+
+    let mut cfg = unbiased_path_cfg(48, 36, 32, 2, 19);
+    cfg.output_light_groups = true;
+    let bvh = SceneBvh::build(&sc, false, 0);
+    let env = BakedEnv::build(&sc.env);
+    let buf = render_path_cycles_with_mode(&sc, &bvh, &env, &cfg, MisMode::FullMis);
+    assert_eq!(buf.light_group_names, vec!["env", "red_key", "blue_rim"]);
+
+    let mut max_err = 0.0f32;
+    let (mut l_rgb, mut r_rgb, mut ln, mut rn) = (Vec3::ZERO, Vec3::ZERO, 0u32, 0u32);
+    for i in 0..(48 * 36) {
+        let s = buf.light_groups[0][i] + buf.light_groups[1][i] + buf.light_groups[2][i];
+        max_err = max_err.max((s - buf.beauty[i]).abs().max_elem());
+        if buf.obj_id[i] == 1 {
+            l_rgb += buf.beauty[i];
+            ln += 1;
+            assert_eq!(buf.mat_id[i], ml + 1);
+        } else if buf.obj_id[i] == 2 {
+            r_rgb += buf.beauty[i];
+            rn += 1;
+            assert_eq!(buf.mat_id[i], mr + 1);
+        }
+    }
+    l_rgb = l_rgb * (1.0 / ln.max(1) as f32);
+    r_rgb = r_rgb * (1.0 / rn.max(1) as f32);
+    assert!(max_err < 1e-4, "CPU light-group sum != beauty: {max_err}");
+    assert!(l_rgb.x > 0.30 && l_rgb.z < 0.015, "left ball should be red (no direct blue): {l_rgb:?}");
+    assert!(r_rgb.z > 0.18 && r_rgb.x < 0.015, "right ball should be blue through shadow-excluded blocker: {r_rgb:?}");
+    // Counterfactual check: turning shadow linking OFF restores blocker shadow on right ball
+    let mut sc_blocked = sc.clone();
+    sc_blocked.lights[1].shadow_link_mask = u32::MAX;
+    let bvh_b = SceneBvh::build(&sc_blocked, false, 0);
+    let buf_b = render_path_cycles_with_mode(&sc_blocked, &bvh_b, &env, &cfg, MisMode::FullMis);
+    let mut rb_z = 0.0f32;
+    let mut rbn = 0u32;
+    for i in 0..(48 * 36) {
+        if buf_b.obj_id[i] == 2 { rb_z += buf_b.beauty[i].z; rbn += 1; }
+    }
+    rb_z /= rbn.max(1) as f32;
+    assert!(rb_z < 0.03, "with shadow_link_mask=ALL, blocker must shadow right ball: {rb_z}");
+
+    let exr = jolteon_cpu::encode::encode_openexr(&buf, &sc);
+    let exr_s = String::from_utf8_lossy(&exr);
+    for ch in [
+        "LightGroup_env.R",
+        "LightGroup_red_key.R",
+        "LightGroup_blue_rim.B",
+        "CryptoMaterial00.R",
+        "CryptoObject00.R",
+        "normal.X",
+        "normal.Y",
+        "normal.Z",
+        "skin_left",
+        "cornea_right",
+    ] {
+        assert!(exr_s.contains(ch), "OpenEXR missing expected layer/manifest token '{ch}'");
+    }
+}

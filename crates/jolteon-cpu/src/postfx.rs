@@ -43,10 +43,16 @@ pub struct RenderBuffers {
     pub variance: Vec<f32>,
     /// First-hit object ID (`0` = background, `obj.id` = mesh object).
     pub obj_id: Vec<u32>,
+    /// First-hit material ID (`0` = background, `mat_idx + 1` = material index, for `CryptoMaterial00`).
+    pub mat_id: Vec<u32>,
     /// First-hit roughness (used for À-Trous delta-lobe bypass & SSR).
     pub roughness: Vec<f32>,
     /// Delta-bounce bypass mask (`true` = pure mirror/glass/emissive).
     pub bypass_denoise: Vec<bool>,
+    /// Optional additive linear RGB Light Group AOVs (`sum_g light_groups[g][px] == beauty[px]`).
+    /// Empty unless `RenderConfig::output_light_groups` or any `Light::group` is set.
+    pub light_group_names: Vec<String>,
+    pub light_groups: Vec<Vec<Vec3>>,
     /// Adaptive sampling convergence stats.
     pub noise_p95: f32,
     pub converged_pct: f32,
@@ -96,8 +102,11 @@ impl RenderBuffers {
             depth: vec![f32::INFINITY; n],
             variance: vec![0.0; n],
             obj_id: vec![0; n],
+            mat_id: vec![0; n],
             roughness: vec![1.0; n],
             bypass_denoise: vec![false; n],
+            light_group_names: Vec::new(),
+            light_groups: Vec::new(),
             noise_p95: 0.0,
             converged_pct: 100.0,
             light_energy: vec![0.0; num_lights],
@@ -122,8 +131,11 @@ impl RenderBuffers {
             depth: vec![f32::INFINITY; n],
             variance: Vec::new(),
             obj_id: vec![0; n],
+            mat_id: vec![0; n],
             roughness: vec![1.0; n],
             bypass_denoise: Vec::new(),
+            light_group_names: Vec::new(),
+            light_groups: Vec::new(),
             noise_p95: 0.0,
             converged_pct: 100.0,
             light_energy: vec![0.0; num_lights],
@@ -149,6 +161,13 @@ impl RenderBuffers {
         self.shadow_tests = 0;
         self.noise_p95 = 0.0;
         self.converged_pct = 100.0;
+    }
+
+    /// Allocate additive per-group linear RGB AOV layers (`names.len()` buffers of `width * height`).
+    pub fn alloc_light_groups(&mut self, names: Vec<String>) {
+        let n = (self.width * self.height) as usize;
+        self.light_groups = names.iter().map(|_| vec![Vec3::ZERO; n]).collect();
+        self.light_group_names = names;
     }
 }
 
@@ -214,7 +233,7 @@ pub fn denoise_atrous(buf: &mut RenderBuffers, mode: DenoiseMode) {
 
     let (passes, is_3x3) = match mode {
         DenoiseMode::Fast3x3 => (4usize, true),
-        DenoiseMode::Atrous5x5 => (5usize, false),
+        DenoiseMode::Atrous5x5 | DenoiseMode::Oidn => (5usize, false),
         DenoiseMode::Off => (0, true),
     };
 

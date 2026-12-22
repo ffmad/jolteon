@@ -1039,30 +1039,57 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Write a valid single-part uncompressed OpenEXR 2.0 file with linear `RGBA`, `albedo`, `normal` (`f16`),
-/// `Z` (`f32`), and `CryptoObject00` (`f32` MurmurHash3_x86_32 ID + coverage).
+/// `Z` (`f32`), `CryptoObject00` & `CryptoMaterial00` (`f32` MurmurHash3_x86_32 ID + coverage), and optional
+/// additive `LightGroup_<name>.{R,G,B}` (`f16`) relighting AOV channels.
 pub fn encode_openexr(buf: &RenderBuffers, scene: &Scene) -> Vec<u8> {
     let w = buf.width as usize;
     let h = buf.height as usize;
 
-    // Channels MUST be sorted alphabetically by name per OpenEXR 2.0 spec!
-    // type: 1 = HALF (f16), 2 = FLOAT (f32)
-    let channels: [(&str, u32); 13] = [
-        ("A", 1),
-        ("B", 1),
-        ("CryptoObject00.A", 2),
-        ("CryptoObject00.B", 2),
-        ("CryptoObject00.G", 2),
-        ("CryptoObject00.R", 2),
-        ("G", 1),
-        ("R", 1),
-        ("Z", 2),
-        ("albedo.B", 1),
-        ("albedo.G", 1),
-        ("albedo.R", 1),
-        ("normal.Z", 1),
-    ];
+    #[derive(Clone)]
+    enum ChSrc {
+        Alpha,
+        Beauty(usize),
+        CryptoObj(usize),
+        CryptoMat(usize),
+        Depth,
+        Albedo(usize),
+        Normal(usize),
+        LightGroup(usize, usize), // (group_idx, rgb_comp)
+    }
 
-    let mut out = Vec::with_capacity(w * h * 40 + 4096);
+    let mut channels: Vec<(String, u32, ChSrc)> = vec![
+        ("A".into(), 1, ChSrc::Alpha),
+        ("B".into(), 1, ChSrc::Beauty(2)),
+        ("G".into(), 1, ChSrc::Beauty(1)),
+        ("R".into(), 1, ChSrc::Beauty(0)),
+        ("CryptoObject00.A".into(), 2, ChSrc::CryptoObj(3)),
+        ("CryptoObject00.B".into(), 2, ChSrc::CryptoObj(2)),
+        ("CryptoObject00.G".into(), 2, ChSrc::CryptoObj(1)),
+        ("CryptoObject00.R".into(), 2, ChSrc::CryptoObj(0)),
+        ("CryptoMaterial00.A".into(), 2, ChSrc::CryptoMat(3)),
+        ("CryptoMaterial00.B".into(), 2, ChSrc::CryptoMat(2)),
+        ("CryptoMaterial00.G".into(), 2, ChSrc::CryptoMat(1)),
+        ("CryptoMaterial00.R".into(), 2, ChSrc::CryptoMat(0)),
+        ("Z".into(), 2, ChSrc::Depth),
+        ("albedo.B".into(), 1, ChSrc::Albedo(2)),
+        ("albedo.G".into(), 1, ChSrc::Albedo(1)),
+        ("albedo.R".into(), 1, ChSrc::Albedo(0)),
+        ("normal.X".into(), 1, ChSrc::Normal(0)),
+        ("normal.Y".into(), 1, ChSrc::Normal(1)),
+        ("normal.Z".into(), 1, ChSrc::Normal(2)),
+    ];
+    for (gi, gname) in buf.light_group_names.iter().enumerate() {
+        if gi < buf.light_groups.len() && buf.light_groups[gi].len() == w * h {
+            channels.push((format!("LightGroup_{gname}.B"), 1, ChSrc::LightGroup(gi, 2)));
+            channels.push((format!("LightGroup_{gname}.G"), 1, ChSrc::LightGroup(gi, 1)));
+            channels.push((format!("LightGroup_{gname}.R"), 1, ChSrc::LightGroup(gi, 0)));
+        }
+    }
+    // Channels MUST be sorted lexicographically by name per OpenEXR 2.0 spec!
+    channels.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let bytes_per_pixel: usize = channels.iter().map(|(_, t, _)| if *t == 1 { 2 } else { 4 }).sum();
+    let mut out = Vec::with_capacity(w * h * bytes_per_pixel + 8192);
     // Magic + Version 2 (single-part scanline)
     out.extend_from_slice(&[0x76, 0x2f, 0x31, 0x01]);
     out.extend_from_slice(&2u32.to_le_bytes());
@@ -1076,7 +1103,7 @@ pub fn encode_openexr(buf: &RenderBuffers, scene: &Scene) -> Vec<u8> {
 
     // channels attribute
     let mut ch_val = Vec::new();
-    for &(cname, ptype) in &channels {
+    for (cname, ptype, _) in &channels {
         ch_val.extend_from_slice(cname.as_bytes());
         ch_val.push(0);
         ch_val.extend_from_slice(&ptype.to_le_bytes());
@@ -1106,7 +1133,7 @@ pub fn encode_openexr(buf: &RenderBuffers, scene: &Scene) -> Vec<u8> {
     write_attr(&mut out, "screenWindowCenter", "v2f", &swc);
     write_attr(&mut out, "screenWindowWidth", "float", &1.0f32.to_le_bytes());
 
-    // Cryptomatte v1.2.0 manifest metadata
+    // Cryptomatte v1.2.0 manifest metadata: CryptoObject
     let mut manifest = String::from("{");
     let mut id_to_hash = vec![0.0f32; scene.objects.len() + 2];
     for (i, obj) in scene.objects.iter().enumerate() {
@@ -1123,6 +1150,25 @@ pub fn encode_openexr(buf: &RenderBuffers, scene: &Scene) -> Vec<u8> {
     write_attr(&mut out, "cryptomatte/f834d0a/name", "string", b"CryptoObject");
     write_attr(&mut out, "cryptomatte/f834d0a/manifest", "string", manifest.as_bytes());
 
+    // Cryptomatte v1.2.0 manifest metadata: CryptoMaterial
+    let (mat_key_h, _) = cryptomatte_hash_f32("CryptoMaterial");
+    let mat_key_hex = format!("{mat_key_h:08x}");
+    let mat_key_prefix = &mat_key_hex[..7];
+    let mut mat_manifest = String::from("{");
+    let mut mid_to_hash = vec![0.0f32; scene.materials.len() + 2];
+    for (i, mat) in scene.materials.iter().enumerate() {
+        let mname = if mat.name.is_empty() { format!("material_{i}") } else { mat.name.clone() };
+        let (h32, hf) = cryptomatte_hash_f32(&mname);
+        mid_to_hash[i + 1] = hf;
+        if i > 0 { mat_manifest.push(','); }
+        mat_manifest.push_str(&format!("\"{mname}\":\"{h32:08x}\""));
+    }
+    mat_manifest.push('}');
+    write_attr(&mut out, &format!("cryptomatte/{mat_key_prefix}/conversion"), "string", b"uint32_to_float32");
+    write_attr(&mut out, &format!("cryptomatte/{mat_key_prefix}/hash"), "string", b"MurmurHash3_32");
+    write_attr(&mut out, &format!("cryptomatte/{mat_key_prefix}/name"), "string", b"CryptoMaterial");
+    write_attr(&mut out, &format!("cryptomatte/{mat_key_prefix}/manifest"), "string", mat_manifest.as_bytes());
+
     // End of header
     out.push(0);
 
@@ -1130,9 +1176,8 @@ pub fn encode_openexr(buf: &RenderBuffers, scene: &Scene) -> Vec<u8> {
     let offset_table_pos = out.len();
     out.resize(offset_table_pos + h * 8, 0);
 
-    // Per-scanline byte size
-    let bytes_per_pixel: usize = channels.iter().map(|&(_, t)| if t == 1 { 2 } else { 4 }).sum();
     let scan_bytes = (w * bytes_per_pixel) as u32;
+    let has_mat_id = buf.mat_id.len() == w * h;
 
     for y in 0..h {
         let line_offset = out.len() as u64;
@@ -1141,37 +1186,72 @@ pub fn encode_openexr(buf: &RenderBuffers, scene: &Scene) -> Vec<u8> {
         out.extend_from_slice(&scan_bytes.to_le_bytes());
 
         let row = y * w;
-        // 1. A (f16)
-        for x in 0..w { out.extend_from_slice(&f32_to_f16(buf.alpha[row + x]).to_le_bytes()); }
-        // 2. B (f16)
-        for x in 0..w { out.extend_from_slice(&f32_to_f16(buf.beauty[row + x].z).to_le_bytes()); }
-        // 3..6. CryptoObject00.{A,B,G,R} (f32) — R=rank0_id, G=rank0_cov, B=0, A=0
-        for _ in 0..w { out.extend_from_slice(&0.0f32.to_le_bytes()); } // A
-        for _ in 0..w { out.extend_from_slice(&0.0f32.to_le_bytes()); } // B
-        for x in 0..w {
-            let cov = if buf.obj_id[row + x] != 0 { 1.0f32 } else { 0.0f32 };
-            out.extend_from_slice(&cov.to_le_bytes());
-        } // G
-        for x in 0..w {
-            let oid = buf.obj_id[row + x] as usize;
-            let hid = id_to_hash.get(oid).copied().unwrap_or(0.0);
-            out.extend_from_slice(&hid.to_le_bytes());
-        } // R
-        // 7. G (f16)
-        for x in 0..w { out.extend_from_slice(&f32_to_f16(buf.beauty[row + x].y).to_le_bytes()); }
-        // 8. R (f16)
-        for x in 0..w { out.extend_from_slice(&f32_to_f16(buf.beauty[row + x].x).to_le_bytes()); }
-        // 9. Z (f32)
-        for x in 0..w {
-            let z = if buf.depth[row + x].is_finite() { buf.depth[row + x] } else { 0.0 };
-            out.extend_from_slice(&z.to_le_bytes());
+        for (_, _, src) in &channels {
+            match *src {
+                ChSrc::Alpha => {
+                    for x in 0..w { out.extend_from_slice(&f32_to_f16(buf.alpha[row + x]).to_le_bytes()); }
+                }
+                ChSrc::Beauty(c) => {
+                    for x in 0..w {
+                        let v = buf.beauty[row + x];
+                        let val = if c == 0 { v.x } else if c == 1 { v.y } else { v.z };
+                        out.extend_from_slice(&f32_to_f16(val).to_le_bytes());
+                    }
+                }
+                ChSrc::CryptoObj(c) => match c {
+                    0 => for x in 0..w {
+                        let oid = buf.obj_id[row + x] as usize;
+                        let hid = id_to_hash.get(oid).copied().unwrap_or(0.0);
+                        out.extend_from_slice(&hid.to_le_bytes());
+                    },
+                    1 => for x in 0..w {
+                        let cov = if buf.obj_id[row + x] != 0 { 1.0f32 } else { 0.0f32 };
+                        out.extend_from_slice(&cov.to_le_bytes());
+                    },
+                    _ => for _ in 0..w { out.extend_from_slice(&0.0f32.to_le_bytes()); },
+                },
+                ChSrc::CryptoMat(c) => match c {
+                    0 => for x in 0..w {
+                        let mid = if has_mat_id { buf.mat_id[row + x] as usize } else { 0 };
+                        let hid = mid_to_hash.get(mid).copied().unwrap_or(0.0);
+                        out.extend_from_slice(&hid.to_le_bytes());
+                    },
+                    1 => for x in 0..w {
+                        let cov = if has_mat_id && buf.mat_id[row + x] != 0 { 1.0f32 } else { 0.0f32 };
+                        out.extend_from_slice(&cov.to_le_bytes());
+                    },
+                    _ => for _ in 0..w { out.extend_from_slice(&0.0f32.to_le_bytes()); },
+                },
+                ChSrc::Depth => {
+                    for x in 0..w {
+                        let z = if buf.depth[row + x].is_finite() { buf.depth[row + x] } else { 0.0 };
+                        out.extend_from_slice(&z.to_le_bytes());
+                    }
+                }
+                ChSrc::Albedo(c) => {
+                    for x in 0..w {
+                        let v = buf.albedo[row + x];
+                        let val = if c == 0 { v.x } else if c == 1 { v.y } else { v.z };
+                        out.extend_from_slice(&f32_to_f16(val).to_le_bytes());
+                    }
+                }
+                ChSrc::Normal(c) => {
+                    for x in 0..w {
+                        let v = buf.normal[row + x];
+                        let val = if c == 0 { v.x } else if c == 1 { v.y } else { v.z };
+                        out.extend_from_slice(&f32_to_f16(val).to_le_bytes());
+                    }
+                }
+                ChSrc::LightGroup(gi, c) => {
+                    let gbuf = &buf.light_groups[gi];
+                    for x in 0..w {
+                        let v = gbuf[row + x];
+                        let val = if c == 0 { v.x } else if c == 1 { v.y } else { v.z };
+                        out.extend_from_slice(&f32_to_f16(val).to_le_bytes());
+                    }
+                }
+            }
         }
-        // 10..12. albedo.{B,G,R} (f16)
-        for x in 0..w { out.extend_from_slice(&f32_to_f16(buf.albedo[row + x].z).to_le_bytes()); }
-        for x in 0..w { out.extend_from_slice(&f32_to_f16(buf.albedo[row + x].y).to_le_bytes()); }
-        for x in 0..w { out.extend_from_slice(&f32_to_f16(buf.albedo[row + x].x).to_le_bytes()); }
-        // 13. normal.Z (f16)
-        for x in 0..w { out.extend_from_slice(&f32_to_f16(buf.normal[row + x].z).to_le_bytes()); }
     }
     out
 }

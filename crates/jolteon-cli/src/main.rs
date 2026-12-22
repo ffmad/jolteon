@@ -4,6 +4,7 @@
 
 mod batch_worker;
 mod eval_worker;
+mod sequence;
 
 use jolteon_cpu::basis::{
     render_light_basis, write_light_basis_outputs, LightBasisOutput, LIGHT_BASIS_LINEARITY_TOLERANCE,
@@ -186,6 +187,7 @@ fn main() -> ExitCode {
         "eval" => cmd_eval(&args[1..]),
         "eval-worker" => eval_worker::run(&args[1..]),
         "batch-worker" => batch_worker::run(&args[1..]),
+        "sequence" => sequence::run(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         other => {
             eprintln!("ERR: unknown command '{other}'. Run `jolteon --help`.");
@@ -200,6 +202,7 @@ fn print_usage() {
 Usage:
   jolteon spec [--gbnf]
   jolteon render <file.glb|obj|stl|usda|blend|-> [options]
+  jolteon sequence <job.json> --out <dir> [options]
   jolteon eval [script.jolt] [options]
   jolteon eval-worker [--backend auto|cpu|gpu] [--no-strict]
     Keep the device open for independent PNG renders. After READY + NUL, send
@@ -221,7 +224,10 @@ Render options:
   --no-fxaa                Disable FXAA 3.11 in Real-Time mode
   --turntable-bench N      Benchmark N consecutive Real-Time orbit frames (reusing BVH/IBL + TAA)
   --tone agx|agx_punchy|pbr_neutral|aces|filmic|standard  Tone mapper (default: agx)
-  --denoise atrous|fast|off  Zero-ML À-Trous denoiser (default: atrous)
+  --denoise atrous|fast|oidn|off  Denoiser (default: atrous; oidn = AOV-guided Intel OIDN)
+  --guide                  Enable auto world-space GPU path guiding for interior scenes
+  --guide-cell FLOAT       Explicit world-space path guiding cell width in meters
+  --prefer speed|quality   Preset (speed: 32 spp MetalRR; quality: 256 spp AOV-OIDN + guide)
   --env PRESET|path.exr|hdr|png|jpg  studio_soft|studio_3point|product_dark_rim|arch_overcast|clear_day_sky|golden_hour_sky|sky or custom map
   --env-rot DEG            Environment HDRI azimuth rotation in degrees (default: 0.0)
   --env-ev FLOAT           Environment HDRI exposure EV offset (default: 0.0)
@@ -328,11 +334,40 @@ fn cmd_render(args: &[String]) -> ExitCode {
             }
             "--denoise" if i + 1 < args.len() => {
                 i += 1;
-                cfg.denoise = match args[i].as_str() {
+                cfg.denoise = match args[i].to_ascii_lowercase().as_str() {
                     "off" => DenoiseMode::Off,
                     "fast" => DenoiseMode::Fast3x3,
+                    "oidn" | "hq" => DenoiseMode::Oidn,
                     _ => DenoiseMode::Atrous5x5,
                 };
+            }
+            "--guide" => { cfg.guide_cell = -1.0; }
+            "--guide-cell" if i + 1 < args.len() => {
+                i += 1;
+                if let Ok(v) = args[i].parse::<f32>() { cfg.guide_cell = v.max(0.0); }
+            }
+            "--prefer" if i + 1 < args.len() => {
+                i += 1;
+                match args[i].to_ascii_lowercase().as_str() {
+                    "speed" | "draft" | "fast" => {
+                        cfg.spp = 32;
+                        cfg.max_bounces = 4;
+                        cfg.denoise = DenoiseMode::Atrous5x5;
+                    }
+                    "quality" | "hero" | "final" => {
+                        cfg.spp = 256;
+                        cfg.max_bounces = 8;
+                        cfg.denoise = if jolteon_cpu::oidn::is_available() {
+                            DenoiseMode::Oidn
+                        } else {
+                            DenoiseMode::Atrous5x5
+                        };
+                        if cfg.guide_cell == 0.0 {
+                            cfg.guide_cell = -1.0;
+                        }
+                    }
+                    _ => {}
+                }
             }
             "--env" if i + 1 < args.len() => { i += 1; env_name = args[i].clone(); }
             "--env-rot" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { env_rot = Some(v); } }
@@ -383,6 +418,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
             "--no-key-light" => add_key_light = false,
             "--strict" => cfg.strict = true,
             "--no-strict" => cfg.strict = false,
+            "--light-groups" => cfg.output_light_groups = true,
             _ => {}
         }
         i += 1;
@@ -805,10 +841,12 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     let mut strict = true;
     let mut out_png: Option<String> = None;
     let mut out_exr: Option<String> = None;
+    let mut lg_dir: Option<String> = None;
     let mut sheet_kind: Option<String> = None;
     let mut render_basis_dir: Option<String> = None;
     let mut script_path: Option<String> = None;
     let mut backend = BackendPref::default_for_build();
+    let mut force_light_groups = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -824,6 +862,8 @@ fn cmd_eval(args: &[String]) -> ExitCode {
             "--no-strict" => strict = false,
             "--out" | "-o" if i + 1 < args.len() => { i += 1; out_png = Some(args[i].clone()); }
             "--exr" if i + 1 < args.len() => { i += 1; out_exr = Some(args[i].clone()); }
+            "--light-groups" => force_light_groups = true,
+            "--light-groups-dir" if i + 1 < args.len() => { i += 1; lg_dir = Some(args[i].clone()); force_light_groups = true; }
             "--sheet" if i + 1 < args.len() => { i += 1; sheet_kind = Some(args[i].clone()); }
             "--render-basis" if i + 1 < args.len() => { i += 1; render_basis_dir = Some(args[i].clone()); }
             "--dump-aov" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_DUMP_AOV", &args[i]); }
@@ -836,6 +876,9 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     }
 
     let mut session = Session::new();
+    if force_light_groups {
+        session.config.output_light_groups = true;
+    }
     let code = if let Some(ref sp) = script_path {
         session.base_dir = Path::new(sp).parent().map(|p| p.to_path_buf());
         match std::fs::read_to_string(sp) {
@@ -852,7 +895,7 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     };
 
     // Constant-memory (<32 MB) streaming PNG path for >2MP CPU eval scripts (e.g. 4K)
-    if backend == BackendPref::Cpu && out_png.is_some() && out_exr.is_none() && sheet_kind.is_none() && render_basis_dir.is_none() {
+    if backend == BackendPref::Cpu && out_png.is_some() && out_exr.is_none() && lg_dir.is_none() && sheet_kind.is_none() && render_basis_dir.is_none() {
         let p = out_png.as_ref().unwrap();
         let res = match session.eval_to_png_auto(&code, strict, Path::new(p)) {
             Ok(r) => r,
@@ -902,7 +945,7 @@ fn cmd_eval(args: &[String]) -> ExitCode {
             eprintln!("ERR [render-basis]: {err}");
             return ExitCode::from(1);
         }
-        return finish_eval(&mut session, res, false, out_png.as_deref(), out_exr.as_deref(), sheet_kind.as_deref());
+        return finish_eval(&mut session, res, false, out_png.as_deref(), out_exr.as_deref(), lg_dir.as_deref(), sheet_kind.as_deref());
     }
 
     // Overlap GPU device + shader library startup with scene loading on all GPU platforms,
@@ -925,7 +968,7 @@ fn cmd_eval(args: &[String]) -> ExitCode {
                 output.recv().map_err(|e| format!("ERR [gpu]: {e}"))?.map_err(|e| format!("ERR [gpu]: {e}"))
             });
             drop(job);
-            finish_eval(&mut session, res, strict, out_png.as_deref(), out_exr.as_deref(), sheet_kind.as_deref())
+            finish_eval(&mut session, res, strict, out_png.as_deref(), out_exr.as_deref(), lg_dir.as_deref(), sheet_kind.as_deref())
         });
     }
 
@@ -936,11 +979,11 @@ fn cmd_eval(args: &[String]) -> ExitCode {
             dispatch_render_scene(scene, cfg, backend).map_err(|e| format!("ERR [gpu]: {e}"))
         }
     });
-    finish_eval(&mut session, res, strict, out_png.as_deref(), out_exr.as_deref(), sheet_kind.as_deref())
+    finish_eval(&mut session, res, strict, out_png.as_deref(), out_exr.as_deref(), lg_dir.as_deref(), sheet_kind.as_deref())
 }
 
 fn finish_eval(session: &mut Session, res: jolteon_dsl::EvalResult, strict: bool,
-               out_png: Option<&str>, out_exr: Option<&str>, sheet_kind: Option<&str>) -> ExitCode {
+               out_png: Option<&str>, out_exr: Option<&str>, lg_dir: Option<&str>, sheet_kind: Option<&str>) -> ExitCode {
     for warn in &session.warnings {
         eprintln!("WARN [eval]: {warn}");
     }
@@ -971,6 +1014,20 @@ fn finish_eval(session: &mut Session, res: jolteon_dsl::EvalResult, strict: bool
         if let Err(e) = std::fs::write(p, session.export_exr()) {
             eprintln!("ERR: write '{p}': {e}");
             return ExitCode::from(1);
+        }
+    }
+    if let Some(dir) = lg_dir {
+        let dir_p = Path::new(dir);
+        if let Err(e) = std::fs::create_dir_all(dir_p) {
+            eprintln!("ERR: create '{dir}': {e}");
+            return ExitCode::from(1);
+        }
+        for (gname, png) in session.export_light_group_pngs() {
+            let fp = dir_p.join(format!("lg_{gname}.png"));
+            if let Err(e) = std::fs::write(&fp, png) {
+                eprintln!("ERR: write '{}': {e}", fp.display());
+                return ExitCode::from(1);
+            }
         }
     }
     ExitCode::SUCCESS

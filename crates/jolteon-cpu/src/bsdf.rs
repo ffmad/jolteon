@@ -14,7 +14,7 @@ use jolteon_ir::{
     eval_foil_crinkle_grad, eval_merillou_scratches, eval_value_fbm3, multi_bounce_ao, DecalPreset,
     Material, Onb, OpenPbrParams, Ray, Scene, Texture2D, TextureMapping, Vec2, Vec3, Vec4,
     WearSubstrate, INV_PI, LOBE_ALPHA_MASK, LOBE_COAT, LOBE_EMISSION, LOBE_FUZZ, LOBE_METAL,
-    LOBE_THIN_FILM, LOBE_THIN_WALLED, LOBE_TRANSMISSION, PI, TAU,
+    LOBE_THIN_FILM, LOBE_THIN_WALLED, LOBE_TRANSMISSION, LOBE_HAIR, PI, TAU,
 };
 
 /// Returns `true` if the hit point on `tri` passes glTF `alphaMode: MASK` (or if the material is opaque).
@@ -80,6 +80,7 @@ pub struct SurfacePoint {
     pub specular_color: Vec3,
     pub specular_weight: f32,
     pub transmission_weight: f32,
+    pub diffuse_transmission_weight: f32,
     pub transmission_color: Vec3,
     pub transmission_depth: f32,
     pub dispersion: f32,
@@ -95,6 +96,12 @@ pub struct SurfacePoint {
     pub thin_film_weight: f32,
     pub thin_film_thickness_nm: f32,
     pub thin_film_ior: f32,
+    pub sss_weight: f32,
+    pub sss_radius: Vec3,
+    pub sss_anisotropy: f32,
+    /// Enabled only inside unbiased path tracing (`path_cycles`); scales surface diffuse by
+    /// `(1 - effective_sss_weight)` so the remaining share enters the 3D random walk without double-counting.
+    pub sss_walk_active: bool,
     pub emission: Vec3,
     pub baked_ao: f32,
     pub ao_tint: Vec3,
@@ -1336,11 +1343,11 @@ impl SurfacePoint {
             }
         } else {
             let mut o = Onb::from_normal(sn);
-            if p.specular_anisotropy.abs() > 1e-3 {
+            if p.specular_anisotropy.abs() > 1e-3 || (flags & LOBE_HAIR) != 0 {
                 let t_raw = Vec3::new(tangent[0], tangent[1], tangent[2]);
                 let t0 = (t_raw - sn * sn.dot(t_raw)).try_normalize().unwrap_or(o.t);
                 let b0 = sn.cross(t0).normalize();
-                let rot = p.specular_rotation * TAU;
+                let rot = if (flags & LOBE_HAIR) != 0 { 0.0 } else { p.specular_rotation * TAU };
                 let (sr, cr) = rot.sin_cos();
                 o.t = (t0 * cr + b0 * sr).normalize();
                 o.b = sn.cross(o.t).normalize();
@@ -1348,7 +1355,7 @@ impl SurfacePoint {
             o
         };
 
-        if coat > 1e-4 {
+        if coat > 1e-4 && (flags & LOBE_HAIR) == 0 {
             flags |= LOBE_COAT;
             if !fast_rt && coat_rough_val > 1e-3 {
                 let r2 = roughness * roughness;
@@ -1399,6 +1406,7 @@ impl SurfacePoint {
             specular_color: Vec3::from_array(p.specular_color).clamp(0.0, 1.0),
             specular_weight: p.specular_weight.clamp(0.0, 1.0),
             transmission_weight: p.transmission_weight.clamp(0.0, 1.0),
+            diffuse_transmission_weight: p.diffuse_transmission_weight.clamp(0.0, 1.0),
             transmission_color: trans_color.clamp(0.0, 1.0),
             transmission_depth: p.transmission_depth.max(0.0),
             thin_walled: (p.flags & LOBE_THIN_WALLED) != 0,
@@ -1422,6 +1430,10 @@ impl SurfacePoint {
             thin_film_weight: p.thin_film_weight.clamp(0.0, 1.0),
             thin_film_thickness_nm: p.thin_film_thickness_nm.max(0.0),
             thin_film_ior: p.thin_film_ior.clamp(1.01, 3.0),
+            sss_weight: p.sss_weight.clamp(0.0, 1.0),
+            sss_radius: Vec3::from_array(p.sss_radius).max(Vec3::ZERO),
+            sss_anisotropy: p.sss_anisotropy.clamp(-0.9, 0.9),
+            sss_walk_active: false,
             emission,
             baked_ao: baked_ao_clamped,
             ao_tint,
@@ -1437,6 +1449,9 @@ impl SurfacePoint {
     /// front-facing hits (eliminates black silhouette fringes on decimated smooth meshes).
     #[inline]
     pub fn clamp_view_normal(&mut self, wo: Vec3) {
+        if (self.flags & LOBE_HAIR) != 0 {
+            return;
+        }
         let nov = self.shading_n.dot(wo);
         if nov < 0.05 {
             // Blend toward geometric normal + small view nudge so shading_n stays safely front-facing
@@ -1452,6 +1467,83 @@ impl SurfacePoint {
             self.onb = onb;
         }
     }
+
+    /// Effective random-walk subsurface scattering weight `[0, 1]` at this shading point.
+    #[inline]
+    pub fn effective_sss_weight(&self) -> f32 {
+        if self.front_face
+            && !self.thin_walled
+            && self.metalness < 0.9999
+            && self.transmission_weight < 0.9999
+            && self.sss_weight > 1e-4
+            && self.sss_radius.max_elem() > 1e-6
+        {
+            self.sss_weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Dielectric specular + clearcoat interface transmission `(1 - E_spec(cos_t)) * (1 - E_coat(cos_t))`
+/// used at random-walk SSS entry and exit (matches OpenPBR / Kulla-Conty directional albedo LUT).
+#[inline]
+pub fn sss_interface_transmission(sp: &SurfacePoint, cos_t: f32) -> f32 {
+    let c = cos_t.clamp(0.005, 1.0);
+    let f0_d = ((sp.ior - 1.0) / (sp.ior + 1.0)).powi(2);
+    let ess = ggx_ess(c, sp.roughness);
+    let ess5 = ggx_ess_f5(c, sp.roughness);
+    let e_avg = ggx_e_avg(sp.roughness);
+    let f_avg_d = (f0_d * (20.0 / 21.0) + (1.0 / 21.0)).clamp(0.0, 1.0);
+    let f_ms_d = (f_avg_d * f_avg_d * e_avg) / (1.0 - f_avg_d * (1.0 - e_avg)).max(1e-4);
+    let e_spec = (sp.specular_weight * (f0_d * ess + (1.0 - f0_d) * ess5 + (1.0 - ess) * f_ms_d))
+        .clamp(0.0, 0.995);
+    let t_spec = 1.0 - e_spec;
+    let t_coat = if (sp.flags & LOBE_COAT) != 0 && sp.coat_weight > 1e-4 {
+        let f0_c = ((sp.coat_ior - 1.0) / (sp.coat_ior + 1.0)).powi(2);
+        let ess_c = ggx_ess(c, sp.coat_roughness);
+        let ess5_c = ggx_ess_f5(c, sp.coat_roughness);
+        let e_cavg = ggx_e_avg(sp.coat_roughness);
+        let f_avg_c = (f0_c * (20.0 / 21.0) + (1.0 / 21.0)).clamp(0.0, 1.0);
+        let f_ms_c = (f_avg_c * f_avg_c * e_cavg) / (1.0 - f_avg_c * (1.0 - e_cavg)).max(1e-4);
+        let e_coat = (sp.coat_weight * (f0_c * ess_c + (1.0 - f0_c) * ess5_c + (1.0 - ess_c) * f_ms_c))
+            .clamp(0.0, 0.995);
+        1.0 - e_coat
+    } else {
+        1.0
+    };
+    t_spec * t_coat
+}
+
+/// Reciprocal exit normalization `coat_tint / ((1 - A * E_spec_avg) * (1 - E_coat_avg))`
+/// ensuring exact continuity with opaque diffuse and white-furnace conservation (`= 1.000`).
+#[inline]
+pub fn sss_exit_norm_rgb(sp: &SurfacePoint) -> Vec3 {
+    let f0_d = ((sp.ior - 1.0) / (sp.ior + 1.0)).powi(2);
+    let e_avg = ggx_e_avg(sp.roughness);
+    let e5_avg = ggx_e_f5_avg(sp.roughness);
+    let f_avg_d = (f0_d * (20.0 / 21.0) + (1.0 / 21.0)).clamp(0.0, 1.0);
+    let f_ms_d = (f_avg_d * f_avg_d * e_avg) / (1.0 - f_avg_d * (1.0 - e_avg)).max(1e-4);
+    let e_spec_avg = (sp.specular_weight * (f0_d * e_avg + (1.0 - f0_d) * e5_avg + (1.0 - e_avg) * f_ms_d))
+        .clamp(0.0, 0.995);
+    let (coat_denom, coat_tint) = if (sp.flags & LOBE_COAT) != 0 && sp.coat_weight > 1e-4 {
+        let f0_c = ((sp.coat_ior - 1.0) / (sp.coat_ior + 1.0)).powi(2);
+        let e_cavg = ggx_e_avg(sp.coat_roughness);
+        let e5_cavg = ggx_e_f5_avg(sp.coat_roughness);
+        let f_avg_c = (f0_c * (20.0 / 21.0) + (1.0 / 21.0)).clamp(0.0, 1.0);
+        let f_ms_c = (f_avg_c * f_avg_c * e_cavg) / (1.0 - f_avg_c * (1.0 - e_cavg)).max(1e-4);
+        let e_coat_avg = (sp.coat_weight * (f0_c * e_cavg + (1.0 - f0_c) * e5_cavg + (1.0 - e_cavg) * f_ms_c))
+            .clamp(0.0, 0.995);
+        ((1.0 - e_coat_avg).max(1e-4), Vec3::ONE.lerp(sp.coat_color, sp.coat_weight))
+    } else {
+        (1.0, Vec3::ONE)
+    };
+    let alb = sp.base_color.clamp(0.0, 1.0);
+    Vec3::new(
+        coat_tint.x / ((1.0 - alb.x * e_spec_avg).max(1e-4) * coat_denom),
+        coat_tint.y / ((1.0 - alb.y * e_spec_avg).max(1e-4) * coat_denom),
+        coat_tint.z / ((1.0 - alb.z * e_spec_avg).max(1e-4) * coat_denom),
+    )
 }
 
 /// 32×32 runtime-generated GGX directional albedo `E_ss(cos_theta, roughness)`,
@@ -1714,7 +1806,31 @@ pub fn eval_bsdf(sp: &SurfacePoint, wo_w: Vec3, wi_w: Vec3) -> Vec3 {
     let wo = sp.onb.to_local(wo_w);
     let wi = sp.onb.to_local(wi_w);
     if wo.z > 1e-5 && wi.z < -1e-5 {
-        return eval_rough_transmission(sp, wo, wi).map_or(Vec3::ZERO, |t| t.f);
+        let mut out = eval_rough_transmission(sp, wo, wi).map_or(Vec3::ZERO, |t| t.f);
+        let dt = sp.diffuse_transmission_weight;
+        let opaque_w = 1.0 - sp.transmission_weight;
+        if dt > 1e-4 && sp.metalness < 0.9999 && opaque_w > 1e-4 {
+            let f0_d = ((sp.ior - 1.0) / (sp.ior + 1.0)).powi(2);
+            let ess_o = ggx_ess(wo.z, sp.roughness);
+            let ess5_o = ggx_ess_f5(wo.z, sp.roughness);
+            let e_avg = ggx_e_avg(sp.roughness);
+            let f_avg_d = (f0_d * (20.0 / 21.0) + (1.0 / 21.0)).clamp(0.0, 1.0);
+            let f_ms_d = (f_avg_d * f_avg_d * e_avg) / (1.0 - f_avg_d * (1.0 - e_avg)).max(1e-4);
+            let e_spec_o = (sp.specular_weight * (f0_d * ess_o + (1.0 - f0_d) * ess5_o + (1.0 - ess_o) * f_ms_d)).clamp(0.0, 0.995);
+            let ess_i = ggx_ess(-wi.z, sp.roughness);
+            let ess5_i = ggx_ess_f5(-wi.z, sp.roughness);
+            let e5_avg = ggx_e_f5_avg(sp.roughness);
+            let e_spec_i = (sp.specular_weight * (f0_d * ess_i + (1.0 - f0_d) * ess5_i + (1.0 - ess_i) * f_ms_d)).clamp(0.0, 0.995);
+            let e_spec_avg = (sp.specular_weight * (f0_d * e_avg + (1.0 - f0_d) * e5_avg + (1.0 - e_avg) * f_ms_d)).clamp(0.0, 0.995);
+            let t_sub = ((1.0 - e_spec_o) * (1.0 - e_spec_i)) / (1.0 - e_spec_avg).max(1e-4);
+            let coat_t = if (sp.flags & LOBE_COAT) != 0 && sp.coat_weight > 1e-4 {
+                1.0 - (sp.coat_weight * fresnel_dielectric(wo.z, 1.0, sp.coat_ior)).clamp(0.0, 0.95)
+            } else {
+                1.0
+            };
+            out += sp.base_color * ((1.0 - sp.metalness) * opaque_w * dt * t_sub * coat_t * INV_PI);
+        }
+        return out;
     }
     if wo.z <= 1e-5 || wi.z <= 1e-5 {
         return Vec3::ZERO;
@@ -1801,7 +1917,10 @@ pub fn eval_bsdf(sp: &SurfacePoint, wo_w: Vec3, wi_w: Vec3) -> Vec3 {
                 num / (1.0 - sp.base_color.y * e_spec_avg).max(1e-4),
                 num / (1.0 - sp.base_color.z * e_spec_avg).max(1e-4),
             );
-            f_diel_diff = eval_eon_diffuse(sp.base_color, sp.diffuse_roughness, wi, wo) * t_sub * opaque_w;
+            let sss_sub = if sp.sss_walk_active { sp.effective_sss_weight() } else { 0.0 };
+            f_diel_diff = eval_eon_diffuse(sp.base_color, sp.diffuse_roughness, wi, wo)
+                * t_sub
+                * (opaque_w * (1.0 - sp.diffuse_transmission_weight) * (1.0 - sss_sub));
         }
     }
 
@@ -1887,6 +2006,9 @@ pub struct BsdfSample {
     pub pdf: f32,
     pub is_delta: bool,
     pub is_transmission: bool,
+    /// `true` when the random-walk subsurface scattering lobe was selected; `weight` is the
+    /// unbiased entry transmission multiplier into the subsurface volume.
+    pub is_sss: bool,
 }
 
 /// Evaluate BSDF PDF for MIS with Direct Light / HDRI sampling.
@@ -1894,7 +2016,12 @@ pub fn eval_bsdf_pdf(sp: &SurfacePoint, wo_w: Vec3, wi_w: Vec3) -> f32 {
     let wo = sp.onb.to_local(wo_w);
     let wi = sp.onb.to_local(wi_w);
     if wo.z > 1e-5 && wi.z < -1e-5 {
-        return eval_rough_transmission(sp, wo, wi).map_or(0.0, |t| t.pdf);
+        let mut pdf = eval_rough_transmission(sp, wo, wi).map_or(0.0, |t| t.pdf);
+        if sp.diffuse_transmission_weight > 1e-4 && sp.metalness < 0.9999 {
+            let (_, _, w_diff, _) = lobe_weights(sp, wo.z, sp.front_face);
+            pdf += w_diff * sp.diffuse_transmission_weight * (-wi.z * INV_PI);
+        }
+        return pdf;
     }
     if wo.z <= 1e-5 || wi.z <= 1e-5 { return 0.0; }
 
@@ -1902,7 +2029,8 @@ pub fn eval_bsdf_pdf(sp: &SurfacePoint, wo_w: Vec3, wi_w: Vec3) -> f32 {
     let h = (wo + wi).normalize();
 
     let pdf_spec = ggx_d(h, sp.alpha_x, sp.alpha_y) * ggx_g1(wo, sp.alpha_x, sp.alpha_y) / (4.0 * wo.z).max(1e-6);
-    let pdf_diff = wi.z * INV_PI;
+    let sss_sub = if sp.sss_walk_active { sp.effective_sss_weight() } else { 0.0 };
+    let pdf_diff = wi.z * INV_PI * (1.0 - sp.diffuse_transmission_weight) * (1.0 - sss_sub);
     let mut pdf = w_spec * pdf_spec + w_diff * pdf_diff;
     if w_coat > 1e-4 {
         let ca = sp.coat_roughness * sp.coat_roughness;
@@ -2051,6 +2179,7 @@ pub fn sample_bsdf(sp: &SurfacePoint, wo_w: Vec3, u_lobe: f32, u: Vec2, front_fa
                     pdf: 1.0,
                     is_delta: true,
                     is_transmission: false,
+                    is_sss: false,
                 });
             }
             let cos_t = (1.0 - sin2_t).sqrt();
@@ -2070,6 +2199,7 @@ pub fn sample_bsdf(sp: &SurfacePoint, wo_w: Vec3, u_lobe: f32, u: Vec2, front_fa
                 pdf: t.pdf,
                 is_delta: false,
                 is_transmission: true,
+                is_sss: false,
             });
         }
 
@@ -2082,30 +2212,68 @@ pub fn sample_bsdf(sp: &SurfacePoint, wo_w: Vec3, u_lobe: f32, u: Vec2, front_fa
             pdf: w_trans,
             is_delta: true,
             is_transmission: true,
+            is_sss: false,
         });
     }
 
     // Reflection always uses continuous GGX VNDF (`roughness >= 0.015`, `alpha >= 0.0004`) with a
     // matching `eval_bsdf` / `eval_bsdf_pdf`, so it is never a delta lobe; flagging it delta would
     // make MIS double-count lights already evaluated by NEE.
-    let wi_local = if u_lobe < w_coat {
+    let (wi_local, is_diff_trans) = if u_lobe < w_coat {
         let ca = sp.coat_roughness * sp.coat_roughness;
         let h = sample_ggx_vndf(wo, ca, ca, u);
-        (-wo).reflect(h).normalize()
+        ((-wo).reflect(h).normalize(), false)
     } else if u_lobe < w_coat + w_spec {
         let h = sample_ggx_vndf(wo, sp.alpha_x, sp.alpha_y, u);
-        (-wo).reflect(h).normalize()
+        ((-wo).reflect(h).normalize(), false)
     } else {
-        crate::sampler::sample_cosine_hemisphere(u)
+        let diff_u = if w_diff > 1e-6 {
+            ((u_lobe - (w_coat + w_spec)) / w_diff).clamp(0.0, 0.999999)
+        } else {
+            0.0
+        };
+        let d = crate::sampler::sample_cosine_hemisphere(u);
+        let sss_sub = if sp.sss_walk_active { sp.effective_sss_weight() } else { 0.0 };
+        let dt_w = if sp.metalness < 0.9999 { sp.diffuse_transmission_weight } else { 0.0 };
+        if dt_w > 1e-4 && diff_u < dt_w {
+            (Vec3::new(d.x, d.y, -d.z), true)
+        } else if sss_sub > 1e-4 && diff_u < dt_w + (1.0 - dt_w) * sss_sub {
+            let p_sss = (w_diff * (1.0 - dt_w) * sss_sub).max(1e-6);
+            let sheen_atten = if (sp.flags & LOBE_FUZZ) != 0
+                && sp.fuzz_weight > 1e-4
+                && (sp.flags & jolteon_ir::LOBE_ASHIKHMIN_VELVET) == 0
+            {
+                (1.0 - (0.35 * sp.fuzz_weight * (1.0 - wo.z).powi(2)).min(0.6)).max(0.0)
+            } else {
+                1.0
+            };
+            let entry_t = sss_interface_transmission(sp, wo.z)
+                * sheen_atten
+                * (1.0 - sp.metalness)
+                * (1.0 - sp.transmission_weight)
+                * (1.0 - dt_w)
+                * sss_sub;
+            return Some(BsdfSample {
+                wi: -sp.geom_n,
+                weight: Vec3::splat((entry_t / p_sss).max(0.0)),
+                pdf: p_sss,
+                is_delta: false,
+                is_transmission: true,
+                is_sss: true,
+            });
+        } else {
+            (d, false)
+        }
     };
 
-    if wi_local.z <= 1e-5 { return None; }
+    let cos_wi = if is_diff_trans { -wi_local.z } else { wi_local.z };
+    if cos_wi <= 1e-5 { return None; }
     let wi_w = sp.onb.to_world(wi_local);
     let f = eval_bsdf(sp, wo_w, wi_w);
     let pdf = eval_bsdf_pdf(sp, wo_w, wi_w);
     if pdf <= 1e-7 { return None; }
 
-    let w_raw = f * (wi_local.z / pdf);
+    let w_raw = f * (cos_wi / pdf);
     if !w_raw.is_finite() { return None; }
 
     Some(BsdfSample {
@@ -2113,7 +2281,8 @@ pub fn sample_bsdf(sp: &SurfacePoint, wo_w: Vec3, u_lobe: f32, u: Vec2, front_fa
         weight: w_raw.max(Vec3::ZERO),
         pdf,
         is_delta: false,
-        is_transmission: false,
+        is_transmission: is_diff_trans,
+        is_sss: false,
     })
 }
 

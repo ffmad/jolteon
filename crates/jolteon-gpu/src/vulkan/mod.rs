@@ -123,9 +123,9 @@ fn create_device(
         return Err("requires Vulkan 1.2".into());
     }
     let limits = props.limits;
-    if limits.max_per_stage_descriptor_storage_buffers < 21
-        || limits.max_descriptor_set_storage_buffers < 21
-        || limits.max_per_stage_resources < 22
+    if limits.max_per_stage_descriptor_storage_buffers < 22
+        || limits.max_descriptor_set_storage_buffers < 22
+        || limits.max_per_stage_resources < 23
     {
         return Err("path tracing requires 21 storage buffers in one compute stage".into());
     }

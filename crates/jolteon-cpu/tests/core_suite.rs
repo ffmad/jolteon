@@ -563,3 +563,286 @@ fn glb_rig_evaluates_rigid_translation_and_rotation_in_memory() {
     let png = jolteon_cpu::encode::encode_png_gray8(3, 3, &mask);
     assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
 }
+
+#[test]
+fn glb_morph_targets_apply_before_linear_blend_skinning_and_reset_to_rest() {
+    // Vertex 0 at (0, 0, 0) bound 100% to joint 0 (root at origin)
+    // Vertex 1 at (0, 1, 0) bound 100% to joint 1 (child at [0, 1, 0], rotated +90 deg around +Z at t=1)
+    // Morph target 0 shifts vertex 1 by (+0.5, 0, 0) -> morphed local (0.5, 1, 0) before skinning.
+    // IBM_1 = translate(0, -1, 0) -> local-to-joint1 = (0.5, 0, 0).
+    // At t=1 (joint1 rotated +90 deg around +Z, weight=1.0):
+    //   world_yup = (0, 1, 0) + R_z(+90 deg) * (0.5, 0, 0) = (0, 1.5, 0)
+    //   world_zup = yup_to_zup(0, 1.5, 0) = (0, 0, 1.5)!
+    // If skinning had wrongly run BEFORE morphing, it would give (0.5, 0, 1.0) instead!
+    let mut bin: Vec<u8> = Vec::new();
+    let push_f32 = |buf: &mut Vec<u8>, vals: &[f32]| -> (usize, usize) {
+        let off = buf.len();
+        for &v in vals { buf.extend_from_slice(&v.to_le_bytes()); }
+        (off, buf.len() - off)
+    };
+    let push_u8 = |buf: &mut Vec<u8>, vals: &[u8]| -> (usize, usize) {
+        let off = buf.len();
+        buf.extend_from_slice(vals);
+        while buf.len() % 4 != 0 { buf.push(0); }
+        (off, vals.len())
+    };
+    let push_u16 = |buf: &mut Vec<u8>, vals: &[u16]| -> (usize, usize) {
+        let off = buf.len();
+        for &v in vals { buf.extend_from_slice(&v.to_le_bytes()); }
+        while buf.len() % 4 != 0 { buf.push(0); }
+        (off, vals.len() * 2)
+    };
+
+    let (pos_off, pos_len) = push_f32(&mut bin, &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.2, 0.0, 0.0]);
+    let (nrm_off, nrm_len) = push_f32(&mut bin, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+    let (dp_off, dp_len) = push_f32(&mut bin, &[0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    let (j0_off, j0_len) = push_u8(&mut bin, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    let (w0_off, w0_len) = push_f32(&mut bin, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+    let (idx_off, idx_len) = push_u16(&mut bin, &[0, 1, 2]);
+    let (ibm_off, ibm_len) = push_f32(&mut bin, &[
+        1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0,  0.0, 0.0, 1.0,
+        1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, -1.0, 0.0, 1.0,
+    ]);
+    let (t_off, t_len) = push_f32(&mut bin, &[0.0, 1.0]);
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    let (rot_off, rot_len) = push_f32(&mut bin, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, s, s]);
+    let (mw_off, mw_len) = push_f32(&mut bin, &[0.0, 1.0]);
+
+    let json = format!(r#"{{
+      "asset":{{"version":"2.0"}},
+      "scene":0,
+      "scenes":[{{"nodes":[0, 2]}}],
+      "nodes":[
+        {{"name":"joint0","children":[1]}},
+        {{"name":"joint1","translation":[0,1,0]}},
+        {{"name":"skinned_mesh","mesh":0,"skin":0,"translation":[99,99,99]}}
+      ],
+      "skins":[{{"joints":[0,1],"inverseBindMatrices":6}}],
+      "meshes":[{{
+        "name":"flex_tri",
+        "weights":[0.0],
+        "primitives":[{{
+          "attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":3,"WEIGHTS_0":4}},
+          "targets":[{{"POSITION":2}}],
+          "indices":5
+        }}]
+      }}],
+      "buffers":[{{"byteLength":{}}}],
+      "bufferViews":[
+        {{"buffer":0,"byteOffset":{pos_off},"byteLength":{pos_len}}},
+        {{"buffer":0,"byteOffset":{nrm_off},"byteLength":{nrm_len}}},
+        {{"buffer":0,"byteOffset":{dp_off},"byteLength":{dp_len}}},
+        {{"buffer":0,"byteOffset":{j0_off},"byteLength":{j0_len}}},
+        {{"buffer":0,"byteOffset":{w0_off},"byteLength":{w0_len}}},
+        {{"buffer":0,"byteOffset":{idx_off},"byteLength":{idx_len}}},
+        {{"buffer":0,"byteOffset":{ibm_off},"byteLength":{ibm_len}}},
+        {{"buffer":0,"byteOffset":{t_off},"byteLength":{t_len}}},
+        {{"buffer":0,"byteOffset":{rot_off},"byteLength":{rot_len}}},
+        {{"buffer":0,"byteOffset":{mw_off},"byteLength":{mw_len}}}
+      ],
+      "accessors":[
+        {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+        {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+        {{"bufferView":2,"componentType":5126,"count":3,"type":"VEC3"}},
+        {{"bufferView":3,"componentType":5121,"count":3,"type":"VEC4"}},
+        {{"bufferView":4,"componentType":5126,"count":3,"type":"VEC4"}},
+        {{"bufferView":5,"componentType":5123,"count":3,"type":"SCALAR"}},
+        {{"bufferView":6,"componentType":5126,"count":2,"type":"MAT4"}},
+        {{"bufferView":7,"componentType":5126,"count":2,"type":"SCALAR"}},
+        {{"bufferView":8,"componentType":5126,"count":2,"type":"VEC4"}},
+        {{"bufferView":9,"componentType":5126,"count":2,"type":"SCALAR"}}
+      ],
+      "animations":[{{
+        "name":"flex",
+        "samplers":[
+          {{"input":7,"output":8,"interpolation":"LINEAR"}},
+          {{"input":7,"output":9,"interpolation":"LINEAR"}}
+        ],
+        "channels":[
+          {{"sampler":0,"target":{{"node":1,"path":"rotation"}}}},
+          {{"sampler":1,"target":{{"node":2,"path":"weights"}}}}
+        ]
+      }}]
+    }}"#, bin.len());
+    let mut jbytes = json.into_bytes();
+    while jbytes.len() % 4 != 0 { jbytes.push(b' '); }
+    while bin.len() % 4 != 0 { bin.push(0); }
+    let total = 12 + 8 + jbytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total as u32).to_le_bytes());
+    glb.extend_from_slice(&(jbytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&jbytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+
+    let mut scene = Scene::default();
+    let (objs, rig) = jolteon_cpu::loaders::load_glb_with_rig(&mut scene, &glb, "skin_morph").unwrap();
+    assert!(rig.has_deformers());
+    assert_eq!(objs.len(), 1);
+    let oi = objs[0];
+    let mi = scene.objects[oi].mesh_idx;
+
+    // Rest pose: skinned mesh node's own [99,99,99] translation MUST be ignored per glTF 2.0 §3.7.3.2!
+    let v1_rest = scene.objects[oi].transform.transform_point(scene.meshes[mi].positions[1]);
+    assert!((v1_rest - Vec3::new(0.0, 0.0, 1.0)).len() < 1e-4, "rest v1={v1_rest:?}");
+
+    // At t=1.0: morph (+0.5, 0, 0) applies BEFORE joint1's +90 deg Z rotation -> Z-up (0, 0, 1.5)!
+    rig.apply_pose(&mut scene, Some(("flex", 1.0))).unwrap();
+    let v1_end = scene.objects[oi].transform.transform_point(scene.meshes[mi].positions[1]);
+    assert!(
+        (v1_end - Vec3::new(0.0, 0.0, 1.5)).len() < 1e-4,
+        "expected morph-then-skin world Z-up (0, 0, 1.5), got {v1_end:?}"
+    );
+
+    // Reset to rest pose cleanly
+    rig.apply_pose(&mut scene, None).unwrap();
+    let v1_back = scene.objects[oi].transform.transform_point(scene.meshes[mi].positions[1]);
+    assert!((v1_back - Vec3::new(0.0, 0.0, 1.0)).len() < 1e-4, "reset v1={v1_back:?}");
+}
+
+#[test]
+fn glb_rejects_unsupported_animation_target_path() {
+    let mut bin: Vec<u8> = Vec::new();
+    for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        bin.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [0.0f32, 1.0] { bin.extend_from_slice(&v.to_le_bytes()); }
+    for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0] { bin.extend_from_slice(&v.to_le_bytes()); }
+    let json = format!(r#"{{
+      "asset":{{"version":"2.0"}},
+      "scene":0,
+      "scenes":[{{"nodes":[0]}}],
+      "nodes":[{{"name":"n0","mesh":0}}],
+      "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],
+      "buffers":[{{"byteLength":{}}}],
+      "bufferViews":[
+        {{"buffer":0,"byteOffset":0,"byteLength":36}},
+        {{"buffer":0,"byteOffset":36,"byteLength":8}},
+        {{"buffer":0,"byteOffset":44,"byteLength":24}}
+      ],
+      "accessors":[
+        {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+        {{"bufferView":1,"componentType":5126,"count":2,"type":"SCALAR"}},
+        {{"bufferView":2,"componentType":5126,"count":2,"type":"VEC3"}}
+      ],
+      "animations":[{{
+        "name":"bad",
+        "samplers":[{{"input":1,"output":2,"interpolation":"LINEAR"}}],
+        "channels":[{{"sampler":0,"target":{{"node":0,"path":"unsupported_custom_path"}}}}]
+      }}]
+    }}"#, bin.len());
+    let mut jbytes = json.into_bytes();
+    while jbytes.len() % 4 != 0 { jbytes.push(b' '); }
+    while bin.len() % 4 != 0 { bin.push(0); }
+    let total = 12 + 8 + jbytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total as u32).to_le_bytes());
+    glb.extend_from_slice(&(jbytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&jbytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+
+    let mut scene = Scene::default();
+    let err = jolteon_cpu::loaders::load_glb_with_rig(&mut scene, &glb, "bad_anim").unwrap_err();
+    assert!(
+        err.contains("unsupported glTF animation target path"),
+        "expected explicit refusal, got: {err}"
+    );
+}
+
+#[test]
+fn glb_two_instances_sharing_deformable_mesh_evaluate_opposing_weights_independently() {
+    // Two nodes share mesh 0 (1 morph target shifting vertex 1 by +0.5 along +Y).
+    // Node 0 animates weight 0 -> +1.0; Node 1 animates weight 0 -> -1.0 (offset +2 along X).
+    // Both MUST receive dedicated scene meshes sharing MeshDeformData and evaluate independently!
+    let mut bin: Vec<u8> = Vec::new();
+    let push_f32 = |buf: &mut Vec<u8>, vals: &[f32]| -> (usize, usize) {
+        let off = buf.len();
+        for &v in vals { buf.extend_from_slice(&v.to_le_bytes()); }
+        (off, buf.len() - off)
+    };
+    let (pos_off, pos_len) = push_f32(&mut bin, &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0]);
+    let (dp_off, dp_len) = push_f32(&mut bin, &[0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0]);
+    let (t_off, t_len) = push_f32(&mut bin, &[0.0, 1.0]);
+    let (w_pos_off, w_pos_len) = push_f32(&mut bin, &[0.0, 1.0]);
+    let (w_neg_off, w_neg_len) = push_f32(&mut bin, &[0.0, -1.0]);
+
+    let json = format!(r#"{{
+      "asset":{{"version":"2.0"}},
+      "scene":0,
+      "scenes":[{{"nodes":[0, 1]}}],
+      "nodes":[
+        {{"name":"inst_a","mesh":0,"weights":[0.0]}},
+        {{"name":"inst_b","mesh":0,"translation":[2,0,0],"weights":[0.0]}}
+      ],
+      "meshes":[{{
+        "name":"shared_morph",
+        "weights":[0.0],
+        "primitives":[{{
+          "attributes":{{"POSITION":0}},
+          "targets":[{{"POSITION":1}}]
+        }}]
+      }}],
+      "buffers":[{{"byteLength":{}}}],
+      "bufferViews":[
+        {{"buffer":0,"byteOffset":{pos_off},"byteLength":{pos_len}}},
+        {{"buffer":0,"byteOffset":{dp_off},"byteLength":{dp_len}}},
+        {{"buffer":0,"byteOffset":{t_off},"byteLength":{t_len}}},
+        {{"buffer":0,"byteOffset":{w_pos_off},"byteLength":{w_pos_len}}},
+        {{"buffer":0,"byteOffset":{w_neg_off},"byteLength":{w_neg_len}}}
+      ],
+      "accessors":[
+        {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+        {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+        {{"bufferView":2,"componentType":5126,"count":2,"type":"SCALAR"}},
+        {{"bufferView":3,"componentType":5126,"count":2,"type":"SCALAR"}},
+        {{"bufferView":4,"componentType":5126,"count":2,"type":"SCALAR"}}
+      ],
+      "animations":[{{
+        "name":"oppose",
+        "samplers":[
+          {{"input":2,"output":3,"interpolation":"LINEAR"}},
+          {{"input":2,"output":4,"interpolation":"LINEAR"}}
+        ],
+        "channels":[
+          {{"sampler":0,"target":{{"node":0,"path":"weights"}}}},
+          {{"sampler":1,"target":{{"node":1,"path":"weights"}}}}
+        ]
+      }}]
+    }}"#, bin.len());
+    let mut jbytes = json.into_bytes();
+    while jbytes.len() % 4 != 0 { jbytes.push(b' '); }
+    while bin.len() % 4 != 0 { bin.push(0); }
+    let total = 12 + 8 + jbytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total as u32).to_le_bytes());
+    glb.extend_from_slice(&(jbytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&jbytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+
+    let mut scene = Scene::default();
+    let (objs, rig) = jolteon_cpu::loaders::load_glb_with_rig(&mut scene, &glb, "shared_deform").unwrap();
+    assert!(rig.has_deformers());
+    assert_eq!(objs.len(), 2);
+    assert_ne!(scene.objects[objs[0]].mesh_idx, scene.objects[objs[1]].mesh_idx);
+
+    rig.apply_pose(&mut scene, Some(("oppose", 1.0))).unwrap();
+    let va = scene.objects[objs[0]].transform.transform_point(scene.meshes[scene.objects[objs[0]].mesh_idx].positions[1]);
+    let vb = scene.objects[objs[1]].transform.transform_point(scene.meshes[scene.objects[objs[1]].mesh_idx].positions[1]);
+    // glTF Y-up (0, 1.5, 0) -> Z-up (0, 0, 1.5); glTF Y-up (2, 0.5, 0) -> Z-up (2, 0, 0.5)
+    assert!((va - Vec3::new(0.0, 0.0, 1.5)).len() < 1e-4, "inst_a v1={va:?}");
+    assert!((vb - Vec3::new(2.0, 0.0, 0.5)).len() < 1e-4, "inst_b v1={vb:?}");
+}
