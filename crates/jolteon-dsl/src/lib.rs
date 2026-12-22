@@ -15,12 +15,13 @@ use jolteon_cpu::oracle::probe_pixel;
 use jolteon_cpu::realtime::TemporalHistory;
 use jolteon_cpu::{render_contact_sheet, RenderOutput};
 use jolteon_ir::{
-    build_anatomical_eye_meshes, hair_melanin_sigma_a, hair_sigma_a_to_preview_albedo,
-    kelvin_to_rgb, DecalAnchor, DecalLayer, DecalPreset, DenoiseMode, DisplaceSpec, EnvPreset,
-    GrainKind, HairGroom, HairGroomConfig, Light, LightKind, Mat4, Material, OpenPbrParams,
-    RenderConfig, RenderEngineKind, Scene, SceneObject, SurfaceDetail, Texture2D, TextureMapping,
-    ToneMapper, UvTransform, Vec3, WearSubstrate, LOBE_CAUSTIC_CASTER, LOBE_DOUBLE_SIDED,
-    LOBE_HAIR, PI,
+    bake_facial_skin_maps, build_anatomical_eye_meshes_ex, generate_iris_texture,
+    generate_sclera_texture, generate_skin_pore_maps, hair_melanin_sigma_a,
+    hair_sigma_a_to_preview_albedo, kelvin_to_rgb, DecalAnchor, DecalLayer, DecalPreset,
+    DenoiseMode, DisplaceSpec, EnvPreset, GrainKind, HairGroom, HairGroomConfig, Light, LightKind,
+    Mat4, Material, OpenPbrParams, RenderConfig, RenderEngineKind, Scene, SceneObject,
+    SurfaceDetail, TextureMapping, ToneMapper, UvTransform, Vec3, WearSubstrate,
+    LOBE_CAUSTIC_CASTER, LOBE_DOUBLE_SIDED, LOBE_HAIR, PI,
 };
 use std::collections::BTreeMap;
 
@@ -32,11 +33,16 @@ Sources:
   box(sx, sy, sz, z0=) | sphere(r, z0=) | cyl(r, h, z0=) | torus(R, r, z0=) | plane(size)
   hair_groom(center=(0,0,0), radii=(0.088,0.102,0.115), strands=10000, segs=10, clumps=72, length=0.22, root_r=0.00075, tip_r=0.00018, wave=0.0085, freq=2.2, clump=0.62, frizz=0.0022, gravity=0.85, part_x=0.02, sides=3, seed=1, save="out.hair")
   hair_swatch(pos=(0,0,0), size=(0.14,0.03,0.28), strands=2400, segs=10, radius=0.0006, wave=0.006, sides=3, seed=1)
-  human_eye(radius=0.012, iris_color=(0.14,0.34,0.42), caustics=true, pos=(0,0,0))
+  human_eye(radius=0.012, replace=eyeball_left, aim=(0,-1,1.56), gaze=(0,0), pupil=0.32, iris_color=(0.14,0.34,0.42), iris_inner=(0.62,0.38,0.12), veins=0.35, caustics=true, pos=(0,0,0))
+  eyebrows(left=eyeball_left, right=eyeball_right, radius=0.012, strands=550, snap=head, seed=1)
+  eyelashes(left=eyeball_left, right=eyeball_right, radius=0.012, strands=180, snap=head, seed=2)
+  portrait_lights(head, hair=hair, eye_l=eye_l, eye_r=eye_r, key_power=16, fill_power=5.5, rim_power=80, catch_power=4.0, env_ev=-4.2)
   studio_cyclorama(size=20, color=(0.14,0.15,0.17), rough=0.85) | flag_card("neg", size=(0.4,0.4)) | aim(hero, az=-90, el=20, dist=0.18)
 Object Pipe (|):
   mat("preset_or_name", from="existing_material", base=(r,g,b), metallic=, rough=, aniso=, ior=, trans=, caustics=, melanin=, redness=, tilt=, azimuth_rough=, hair_var=, dispersion=, sss=, sss_radius=(r,g,b), sss_radius_mm=(r,g,b), sss_aniso=, bevel_mm=, finish="cast_stipple"|"bead_blast"|"foil_crinkle", bump_mm=, grain_mm=, smudge=, edge_wear=, wear_mm=, wear_bias=(x,y,z), substrate="auto"|"metal"|"polymer", cavity=, joint_grime=, joint_mm=, dust=, dust_color=, scratches=, scratch_mm=, collimated=(ax,ay,az), eyebox_deg=, speckle=, speckle_mm=, normal_map=, disp_map=, disp_mm=, disp_midlevel=0.5, disp_smooth=true, disp_vector=false, triplanar_mm=, shader="..." or shader_file="path.surface", coat=, coat_rough=, fuzz=, irid=, emission=)
   displace(mm=0.03, finish="cast_stipple", grain_mm=0.32, map="height.png|.exr", edge_mm=0.6, max_tris=180000, midlevel=0.5, smooth=true, vector=false)
+  skin_detail(left_eye=eyeball_left, right_eye=eyeball_right, base=(0.75,0.49,0.38), lip=(0.60,0.28,0.28), normal_scale=0.65, displace_mm=0.0, pore_tile=14.0, res=1024, seed=1)
+  hide()
   decal("anchor_name", map="art.png", preset="foil_sticker"|"silkscreen", peel=0.35, scuff=0.45, crinkle=0.45, thickness_mm=0.08, rough=0.32, opacity=1.0)
   Surface shaders: assignments to base, rough, metallic, coat, ior, dispersion, trans_color, emission; inputs pos, normal, uv. Example: grain=noise(pos*6); rough=0.1+0.5*grain
   place(x=, y=, z=) | ground(z=0) | move(x,y,z) | rot(rx,ry,rz) | scale(s)
@@ -58,7 +64,7 @@ Meter:
 Camera & Render:
   focus(parts="a,b", tags="top,side", lineage=(3,7), context_spp=4, dilate=1) | focus(off)  # pt only: full spp where paths touch the focus (Sculta --provenance .glb)
   camera(fov=45, lens=, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z)) | frame(hero, fill=0.72, az=32, el=22) | focus_on(part)
-  render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, lens_dirt=0, dispersion=0, ssr=true, ssilvb=true, transparent=false, dark_field=false, crop=false, include_hulls=false, lod=0, seed=42, adaptive=0.02, light_groups=false, strict=true)"#
+  render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"oidn"|"off", ev=0, auto_ev=false, bloom=0.03, lens_dirt=0, dispersion=0, ssr=true, ssilvb=true, transparent=false, dark_field=false, crop=false, include_hulls=false, lod=0, seed=42, adaptive=0.02, light_groups=false, denoise_light_groups=false, strict=true)"#
 }
 
 /// GBNF grammar for constrained decoding (`jolteon spec --gbnf`).
@@ -860,7 +866,17 @@ impl Session {
                 if let Some(v) = args.f32_kw("part_x") { cfg.part_x = v; }
                 if let Some(v) = args.f32_kw("seed") { cfg.seed = v as u32; }
                 let sides = args.f32_kw("sides").unwrap_or(3.0) as u32;
-                let groom = HairGroom::from_head_ellipsoid(&alias, center, radii, &cfg);
+                let mut groom = HairGroom::from_head_ellipsoid(&alias, center, radii, &cfg);
+                if let Some(snap_name) = args.str_kw("snap") {
+                    if let Some(oi) = self.resolve_first_object(snap_name) {
+                        let mesh_idx = self.scene.objects[oi].mesh_idx;
+                        let xf = self.scene.objects[oi].transform;
+                        let mesh = self.scene.meshes[mesh_idx].clone();
+                        groom.snap_to_surface(&mesh, xf, -0.0005, 0.0022);
+                    } else {
+                        return Err(format!("hair_groom: snap target '{snap_name}' not found"));
+                    }
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(save_rel) = args.str_kw("save") {
                     let save_path = self.base_dir.as_deref().unwrap_or(std::path::Path::new(".")).join(save_rel);
@@ -894,53 +910,45 @@ impl Session {
                 Ok(PipeTarget::Objects(vec![oi]))
             }
             "human_eye" => {
-                let r = args.f32_kw("radius").or_else(|| args.f32_pos(0)).unwrap_or(0.012);
-                let pos = Vec3::from_array(args.vec3_kw("pos").unwrap_or([0.0, 0.0, 0.0]));
-                let iris_col = args.vec3_kw("iris_color").unwrap_or([0.16, 0.36, 0.44]);
-                let caustics = args.bool_kw("caustics").unwrap_or(true);
-
-                // Procedural 512x512 radial fibrous iris stroma texture (limbal ring + collarette + golden crypts)
-                let tex_sz = 512u32;
-                let mut iris_px = vec![0u8; (tex_sz * tex_sz * 4) as usize];
-                for py in 0..tex_sz {
-                    let dy = (py as f32 + 0.5) / tex_sz as f32 * 2.0 - 1.0;
-                    for px in 0..tex_sz {
-                        let dx = (px as f32 + 0.5) / tex_sz as f32 * 2.0 - 1.0;
-                        let rad = (dx * dx + dy * dy).sqrt().clamp(0.0, 1.0);
-                        let ang = dy.atan2(dx);
-                        let f1 = (ang * 24.0 + (ang * 7.0).sin() * 1.3 + rad * 5.0).sin();
-                        let f2 = (ang * 61.0 - rad * 9.0).sin();
-                        let f3 = (ang * 113.0 + rad * 15.0).sin();
-                        let fibers = (0.55 + 0.25 * f1 + 0.14 * f2 + 0.08 * f3).clamp(0.15, 1.15);
-                        let coll = (-((rad - 0.36) / 0.16).powi(2)).exp();
-                        let limbus = 1.0 - ((rad - 0.80) / 0.20).clamp(0.0, 1.0).powf(1.6) * 0.78;
-                        let warm_inner = [0.62f32, 0.38, 0.12];
-                        let mut rgb = [0.0f32; 3];
-                        for c in 0..3 {
-                            let base_c = iris_col[c] * (1.0 - 0.58 * coll) + warm_inner[c] * (0.58 * coll);
-                            rgb[c] = (base_c * fibers * limbus).clamp(0.0, 1.0);
+                let mut pos = Vec3::from_array(args.vec3_kw("pos").unwrap_or([0.0, 0.0, 0.0]));
+                let mut r = args.f32_kw("radius").or_else(|| args.f32_pos(0)).unwrap_or(0.012);
+                if let Some(rep_name) = args.str_kw("replace").or_else(|| args.str_kw("at")) {
+                    if let Some((c, rad, rep_ids)) = self.resolve_obj_sphere(rep_name) {
+                        pos = c;
+                        if args.f32_kw("radius").is_none() && args.f32_pos(0).is_none() {
+                            r = rad.clamp(0.008, 0.018);
                         }
-                        let off = ((py * tex_sz + px) * 4) as usize;
-                        // Store as sRGB u8
-                        for c in 0..3 {
-                            iris_px[off + c] = (rgb[c].powf(1.0 / 2.2) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        if args.str_kw("replace").is_some() {
+                            self.hide_objects(&rep_ids);
                         }
-                        iris_px[off + 3] = 255;
+                    } else {
+                        return Err(format!("human_eye: object '{rep_name}' not found"));
                     }
                 }
+                let iris_col = args.vec3_kw("iris_color").unwrap_or([0.16, 0.36, 0.44]);
+                let inner_col = args.vec3_kw("iris_inner").unwrap_or([0.62, 0.38, 0.12]);
+                let pupil_ratio = args.f32_kw("pupil").unwrap_or(0.32).clamp(0.18, 0.60);
+                let veins = args.f32_kw("veins").unwrap_or(0.38).clamp(0.0, 1.5);
+                let seed = args.f32_kw("seed").unwrap_or(1.0) as u32;
+                let caustics = args.bool_kw("caustics").unwrap_or(true);
+
                 let iris_tex_id = self.scene.textures.len() as u32;
-                self.scene.textures.push(Texture2D::from_rgba8("eye_iris_tex", tex_sz, tex_sz, iris_px, true));
+                self.scene.textures.push(generate_iris_texture(512, iris_col, inner_col, seed));
+                let sclera_tex_id = self.scene.textures.len() as u32;
+                self.scene.textures.push(generate_sclera_texture(512, veins, seed));
 
                 let mut sclera_p = OpenPbrParams::default();
-                sclera_p.base_color = [0.88, 0.84, 0.81];
-                sclera_p.specular_roughness = 0.16;
+                sclera_p.base_color = [1.0, 1.0, 1.0];
+                sclera_p.specular_roughness = 0.14;
                 sclera_p.specular_ior = 1.40;
-                sclera_p.coat_weight = 0.85;
-                sclera_p.coat_roughness = 0.03;
+                sclera_p.coat_weight = 0.90;
+                sclera_p.coat_roughness = 0.025;
                 sclera_p.sss_weight = 0.85;
                 sclera_p.sss_radius = [0.0036, 0.0018, 0.0012];
                 sclera_p.sss_anisotropy = 0.65;
-                let sclera_mat = self.scene.add_material(Material::from_pbr("eye_sclera_mat", sclera_p));
+                let mut sclera_m = Material::from_pbr("eye_sclera_mat", sclera_p);
+                sclera_m.textures.base_color = Some(sclera_tex_id);
+                let sclera_mat = self.scene.add_material(sclera_m);
 
                 let mut iris_p = OpenPbrParams::default();
                 iris_p.base_color = [1.0, 1.0, 1.0];
@@ -952,9 +960,9 @@ impl Session {
                 let iris_mat = self.scene.add_material(iris_m);
 
                 let mut pupil_p = OpenPbrParams::default();
-                pupil_p.base_color = [0.005, 0.005, 0.006];
+                pupil_p.base_color = [0.004, 0.004, 0.005];
                 pupil_p.specular_weight = 0.0;
-                pupil_p.specular_roughness = 0.9;
+                pupil_p.specular_roughness = 0.95;
                 let pupil_mat = self.scene.add_material(Material::from_pbr("eye_pupil_mat", pupil_p));
 
                 let mut cornea_m = Material::preset("cornea");
@@ -964,9 +972,34 @@ impl Session {
                 }
                 let cornea_mat = self.scene.add_material(cornea_m);
 
-                let (m_sclera, m_iris, m_cornea, m_pupil) =
-                    build_anatomical_eye_meshes(r, sclera_mat, iris_mat, cornea_mat, pupil_mat);
-                let xf = Mat4::from_translation(pos);
+                let (m_sclera, m_iris, m_cornea, m_pupil) = build_anatomical_eye_meshes_ex(
+                    r, pupil_ratio, sclera_mat, iris_mat, cornea_mat, pupil_mat,
+                );
+
+                // Compute orientation: local -Y looks toward aim target or gaze (yaw_deg, pitch_deg)
+                let look_dir = if let Some(aim_pt) = self.resolve_point_arg(&args, "aim") {
+                    (aim_pt - pos).try_normalize().unwrap_or(Vec3::new(0.0, -1.0, 0.0))
+                } else if let Some(g) = args.vec2_kw("gaze") {
+                    let yaw = g[0] * (PI / 180.0);
+                    let pitch = g[1] * (PI / 180.0);
+                    Vec3::new(yaw.sin() * pitch.cos(), -yaw.cos() * pitch.cos(), pitch.sin()).normalize()
+                } else {
+                    Vec3::new(0.0, -1.0, 0.0)
+                };
+                // Eye local -Y = look_dir => local +Y = -look_dir; local +X = look_dir x +Z (or +Z x (+Y))
+                let local_y = -look_dir;
+                let ref_up = if local_y.z.abs() > 0.98 { Vec3::X } else { Vec3::Z };
+                let local_x = ref_up.cross(local_y).normalize();
+                let local_z = local_x.cross(local_y).normalize();
+                let xf = Mat4 {
+                    cols: [
+                        [local_x.x, local_x.y, local_x.z, 0.0],
+                        [local_y.x, local_y.y, local_y.z, 0.0],
+                        [local_z.x, local_z.y, local_z.z, 0.0],
+                        [pos.x, pos.y, pos.z, 1.0],
+                    ],
+                };
+
                 let mut objs = Vec::with_capacity(4);
                 for (suffix, mesh, mat_id, is_hero) in [
                     ("sclera", m_sclera, sclera_mat, true),
@@ -982,6 +1015,179 @@ impl Session {
                     objs.push(self.scene.add_object(obj));
                 }
                 Ok(PipeTarget::Objects(objs))
+            }
+            "eyebrows" | "eyelashes" => {
+                let left_eye = self
+                    .resolve_point_arg(&args, "left")
+                    .ok_or_else(|| format!("{fname}: missing left=(x,y,z) or left=eyeball_left"))?;
+                let right_eye = self
+                    .resolve_point_arg(&args, "right")
+                    .ok_or_else(|| format!("{fname}: missing right=(x,y,z) or right=eyeball_right"))?;
+                let mut r = args.f32_kw("radius").unwrap_or(0.0115);
+                if args.f32_kw("radius").is_none() {
+                    if let Some(lname) = args.str_kw("left") {
+                        if let Some((_, rad, _)) = self.resolve_obj_sphere(lname) {
+                            r = rad.clamp(0.008, 0.016);
+                        }
+                    }
+                }
+                let seed = args.f32_kw("seed").unwrap_or(if fname == "eyebrows" { 1.0 } else { 2.0 }) as u32;
+                let sides = args.f32_kw("sides").unwrap_or(3.0) as u32;
+                let mut groom = if fname == "eyebrows" {
+                    let strands = args.f32_kw("strands").unwrap_or(620.0) as usize;
+                    HairGroom::eyebrows(&alias, left_eye, right_eye, r, strands, seed)
+                } else {
+                    let strands = args.f32_kw("strands").unwrap_or(180.0) as usize;
+                    HairGroom::eyelashes(&alias, left_eye, right_eye, r, strands, seed)
+                };
+                if let Some(snap_name) = args.str_kw("snap") {
+                    if let Some(oi) = self.resolve_first_object(snap_name) {
+                        let mesh_idx = self.scene.objects[oi].mesh_idx;
+                        let xf = self.scene.objects[oi].transform;
+                        let mesh = self.scene.meshes[mesh_idx].clone();
+                        let (r_off, keep_out) = if fname == "eyebrows" {
+                            (-0.00025, 0.00045)
+                        } else {
+                            (-0.00015, 0.00025)
+                        };
+                        groom.snap_to_surface(&mesh, xf, r_off, keep_out);
+                    } else {
+                        return Err(format!("{fname}: snap target '{snap_name}' not found"));
+                    }
+                }
+                let preset_name = if fname == "eyebrows" { "hair_brunette" } else { "hair_black" };
+                let mat_id = self.scene.add_material(Material::preset(preset_name));
+                let mid = self.scene.add_mesh(groom.to_mesh(mat_id, sides));
+                let mut obj = SceneObject::new(0, &alias, mid);
+                obj.material_override = Some(mat_id);
+                obj.is_hero = false;
+                let oi = self.scene.add_object(obj);
+                Ok(PipeTarget::Objects(vec![oi]))
+            }
+            "portrait_lights" => {
+                // One-line photoreal portrait studio rig with Light Linking + additive LightGroup AOVs
+                let head_b = self.resolve_bounds(args.ident_pos(0).or_else(|| args.str_kw("head")));
+                let center = if let Some(c) = self.resolve_point_arg(&args, "center") {
+                    c
+                } else if head_b.is_valid() {
+                    // For full-body meshes, center near upper head (~92% Z); for bust/head, near center
+                    let h = head_b.max.z - head_b.min.z;
+                    if h > 0.6 {
+                        Vec3::new(head_b.center().x, head_b.min.y + 0.08, head_b.max.z - 0.11)
+                    } else {
+                        head_b.center()
+                    }
+                } else {
+                    Vec3::new(0.0, 0.0, 1.56)
+                };
+                let key_p = args.f32_kw("key_power").unwrap_or(11.0);
+                let fill_p = args.f32_kw("fill_power").unwrap_or(2.2);
+                let rim_p = args.f32_kw("rim_power").unwrap_or(72.0);
+                let catch_p = args.f32_kw("catch_power").unwrap_or(3.0);
+                let env_ev = args.f32_kw("env_ev").unwrap_or(-5.0);
+
+                self.scene.lights.clear();
+                self.scene.env.preset = EnvPreset::StudioSoft;
+                self.scene.env.exposure_ev = env_ev;
+
+                let head_ids = args
+                    .ident_pos(0)
+                    .or_else(|| args.str_kw("head"))
+                    .map(|n| self.resolve_objects_by_name(n))
+                    .unwrap_or_default();
+                let hair_ids = args
+                    .str_kw("hair")
+                    .map(|n| self.resolve_objects_by_name(n))
+                    .unwrap_or_default();
+                let mut eye_ids = Vec::new();
+                for k in ["eyes", "eye_l", "eye_r"] {
+                    if let Some(n) = args.str_kw(k) {
+                        eye_ids.extend(self.resolve_objects_by_name(n));
+                    }
+                }
+
+                // 1. Key softbox (editorial 50-deg Rembrandt key: sculpts nose/cheekbones + reveals skin pores!)
+                let mut l_key = Light::area_rect(
+                    "portrait_key",
+                    center + Vec3::new(-0.62, -0.36, 0.30),
+                    center,
+                    0.42,
+                    0.42,
+                    kelvin_to_rgb(5300.0),
+                    key_p,
+                );
+                l_key.group = Some("key".into());
+                self.scene.lights.push(l_key);
+
+                // 2. Soft cool skin fill (camera-right, excluded from hair so hair retains rich contrast)
+                let mut l_fill = Light::area_rect(
+                    "portrait_fill",
+                    center + Vec3::new(0.60, -0.44, -0.04),
+                    center,
+                    0.65,
+                    0.65,
+                    kelvin_to_rgb(7400.0),
+                    fill_p,
+                );
+                l_fill.group = Some("fill".into());
+                if !hair_ids.is_empty() {
+                    let mut mask = 0u32;
+                    for &oi in &hair_ids {
+                        let bit = self.ensure_obj_link_bit(oi);
+                        mask |= 1u32 << bit;
+                    }
+                    l_fill.light_link_mask &= !mask;
+                }
+                self.scene.lights.push(l_fill);
+
+                // 3. Hair rim light (warm back-side kicker linked ONLY to hair, shadow-excluded from head)
+                if !hair_ids.is_empty() {
+                    let mut l_rim = Light::point(
+                        "portrait_hair_rim",
+                        center + Vec3::new(0.28, -0.14, 0.26),
+                        kelvin_to_rgb(4300.0),
+                        rim_p,
+                        0.035,
+                    );
+                    l_rim.group = Some("hair_rim".into());
+                    let mut hmask = 0u32;
+                    for &oi in &hair_ids {
+                        let bit = self.ensure_obj_link_bit(oi);
+                        hmask |= 1u32 << bit;
+                    }
+                    l_rim.light_link_mask = hmask;
+                    if !head_ids.is_empty() {
+                        let mut smask = 0u32;
+                        for &oi in &head_ids {
+                            let bit = self.ensure_obj_shadow_bit(oi);
+                            smask |= 1u32 << bit;
+                        }
+                        l_rim.shadow_link_mask &= !smask;
+                    }
+                    self.scene.lights.push(l_rim);
+                }
+
+                // 4. Dedicated eye catchlight specular card (linked ONLY to eyes so skin gets zero harsh glare!)
+                if !eye_ids.is_empty() {
+                    let mut l_catch = Light::area_rect(
+                        "portrait_eye_catch",
+                        center + Vec3::new(-0.18, -0.46, 0.14),
+                        center,
+                        0.12,
+                        0.12,
+                        kelvin_to_rgb(5800.0),
+                        catch_p,
+                    );
+                    l_catch.group = Some("eye_catch".into());
+                    let mut emask = 0u32;
+                    for &oi in &eye_ids {
+                        let bit = self.ensure_obj_link_bit(oi);
+                        emask |= 1u32 << bit;
+                    }
+                    l_catch.light_link_mask = emask;
+                    self.scene.lights.push(l_catch);
+                }
+                Ok(PipeTarget::None)
             }
             "studio_cyclorama" | "cyclorama" => {
                 let sz = args.f32_kw("size").or_else(|| args.f32_pos(0)).unwrap_or(20.0);
@@ -1417,6 +1623,10 @@ impl Session {
                 if let Some(lod) = args.f32_kw("lod") { self.config.lod_level = lod as u8; }
                 if let Some(seed) = args.f32_kw("seed") { self.config.seed = seed as u32; }
                 if let Some(lg) = args.bool_kw("light_groups") { self.config.output_light_groups = lg; }
+                if let Some(dlg) = args.bool_kw("denoise_light_groups") {
+                    self.config.denoise_light_groups = dlg;
+                    if dlg { self.config.output_light_groups = true; }
+                }
                 if let Some(st) = args.bool_kw("strict") { self.config.strict = st; }
                 *did_render = true;
                 Ok(PipeTarget::None)
@@ -1858,6 +2068,109 @@ impl Session {
                 }
                 Ok(())
             }
+            ("skin_detail", PipeTarget::Objects(ids)) => {
+                let base_skin = args.vec3_kw("base").unwrap_or([0.46, 0.27, 0.19]);
+                let lip_tint = args.vec3_kw("lip").unwrap_or([0.32, 0.12, 0.12]);
+                let normal_scale = args.f32_kw("normal_scale").unwrap_or(0.95).clamp(0.0, 2.5);
+                let disp_mm = args.f32_kw("displace_mm").or_else(|| args.f32_kw("disp_mm")).unwrap_or(0.0).max(0.0);
+                let pore_tile = args.f32_kw("pore_tile").unwrap_or(10.0).max(1.0);
+                let res = args.f32_kw("res").unwrap_or(1024.0).clamp(256.0, 2048.0) as u32;
+                let seed = args.f32_kw("seed").unwrap_or(1.0) as u32;
+                let left_eye = self.resolve_point_arg(&args, "left_eye");
+                let right_eye = self.resolve_point_arg(&args, "right_eye");
+
+                for &oi in ids.iter() {
+                    let mesh_idx = self.scene.objects[oi].mesh_idx;
+                    let xf = self.scene.objects[oi].transform;
+                    let has_uvs = self.scene.meshes[mesh_idx].uvs.len() == self.scene.meshes[mesh_idx].positions.len()
+                        && !self.scene.meshes[mesh_idx].uvs.is_empty();
+
+                    let mut mat = Material::preset("human_skin");
+                    mat.pbr.base_diffuse_roughness = args.f32_kw("diff_rough").unwrap_or(0.35);
+                    mat.pbr.specular_weight = args.f32_kw("spec").unwrap_or(0.68);
+                    mat.pbr.coat_weight = args.f32_kw("coat").unwrap_or(0.16);
+                    mat.pbr.coat_roughness = args.f32_kw("coat_rough").unwrap_or(0.22);
+                    if let Some(sss) = args.f32_kw("sss") { mat.pbr.sss_weight = sss.clamp(0.0, 1.0); }
+                    if let Some(sr) = args.vec3_kw("sss_radius_mm") {
+                        mat.pbr.sss_radius = [sr[0] * 0.001, sr[1] * 0.001, sr[2] * 0.001];
+                    }
+
+                    let height_tex_id = if has_uvs && left_eye.is_some() && right_eye.is_some() {
+                        let mesh_clone = self.scene.meshes[mesh_idx].clone();
+                        let maps = bake_facial_skin_maps(
+                            &mesh_clone,
+                            xf,
+                            left_eye.unwrap(),
+                            right_eye.unwrap(),
+                            base_skin,
+                            lip_tint,
+                            res,
+                            pore_tile,
+                            seed,
+                        )?;
+                        let alb_id = self.scene.textures.len() as u32;
+                        self.scene.textures.push(maps.albedo);
+                        let mr_id = self.scene.textures.len() as u32;
+                        self.scene.textures.push(maps.metallic_roughness);
+                        let nrm_id = self.scene.textures.len() as u32;
+                        self.scene.textures.push(maps.normal);
+                        let h_id = self.scene.textures.len() as u32;
+                        self.scene.textures.push(maps.height_f32);
+                        mat.pbr.base_color = [1.0, 1.0, 1.0];
+                        mat.pbr.specular_roughness = 1.0; // modulated by facial MR texture
+                        mat.textures.base_color = Some(alb_id);
+                        mat.textures.metallic_roughness = Some(mr_id);
+                        mat.textures.normal = Some(nrm_id);
+                        mat.textures.normal_scale = normal_scale;
+                        Some(h_id)
+                    } else {
+                        // Fallback for meshes without UVs or eye landmarks: tileable pore normal + MR
+                        let (h_tex, nrm_tex, mr_tex) = generate_skin_pore_maps(512, 1.0, 0.25, seed);
+                        let mr_id = self.scene.textures.len() as u32;
+                        self.scene.textures.push(mr_tex);
+                        let nrm_id = self.scene.textures.len() as u32;
+                        self.scene.textures.push(nrm_tex);
+                        let h_id = self.scene.textures.len() as u32;
+                        self.scene.textures.push(h_tex);
+                        mat.pbr.base_color = base_skin;
+                        mat.pbr.specular_roughness = 1.0;
+                        mat.textures.metallic_roughness = Some(mr_id);
+                        mat.textures.normal = Some(nrm_id);
+                        mat.textures.normal_scale = normal_scale;
+                        mat.textures.uv_transform.scale = [pore_tile, pore_tile];
+                        Some(h_id)
+                    };
+                    mat.pbr.recompute_flags();
+                    let mid = self.scene.add_material(mat);
+                    if let Some(o) = self.scene.objects.get_mut(oi) {
+                        o.material_override = Some(mid);
+                    }
+                    if disp_mm > 1e-4 && has_uvs {
+                        if let Some(hid) = height_tex_id {
+                            let edge_m = args.f32_kw("edge_mm").unwrap_or(1.8) * 0.001;
+                            let max_tris = args.f32_kw("max_tris").unwrap_or(160_000.0) as usize;
+                            self.apply_displacement_to_objects(
+                                &[oi],
+                                edge_m,
+                                max_tris,
+                                SurfaceDetail::default(),
+                                Some(hid),
+                                disp_mm * 0.001,
+                                TextureMapping::Uv,
+                                UvTransform::default(),
+                                0.5,
+                                true,
+                                false,
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ("hide", PipeTarget::Objects(ids)) => {
+                self.hide_objects(ids);
+                Ok(())
+            }
             ("camera_visible", PipeTarget::Objects(ids)) => {
                 let flag = args.bool_pos(0).unwrap_or(true);
                 for &oi in ids.iter() {
@@ -2276,6 +2589,68 @@ impl Session {
             self.scene.decals.push(layer);
         }
         Ok(())
+    }
+
+    fn resolve_objects_by_name(&self, name: &str) -> Vec<usize> {
+        if let Some(ids) = self.vars.get(name) {
+            return ids.clone();
+        }
+        if let Some(oi) = self.scene.find_object(name) {
+            return vec![oi];
+        }
+        Vec::new()
+    }
+
+    fn resolve_first_object(&self, name: &str) -> Option<usize> {
+        self.resolve_objects_by_name(name).into_iter().next()
+    }
+
+    fn resolve_obj_sphere(&self, name: &str) -> Option<(Vec3, f32, Vec<usize>)> {
+        let ids = self.resolve_objects_by_name(name);
+        if ids.is_empty() {
+            return None;
+        }
+        let mut b = jolteon_ir::Aabb::EMPTY;
+        for &oi in &ids {
+            b.grow_aabb(self.scene.object_bounds(oi));
+        }
+        if !b.is_valid() {
+            return None;
+        }
+        let ext = b.extent();
+        let rad = 0.5 * ext.x.max(ext.y).max(ext.z);
+        Some((b.center(), rad, ids))
+    }
+
+    fn resolve_point_arg(&self, args: &CallArgs, key: &str) -> Option<Vec3> {
+        if let Some(v) = args.vec3_kw(key) {
+            return Some(Vec3::from_array(v));
+        }
+        if let Some(name) = args.str_kw(key) {
+            if let Some((c, _, _)) = self.resolve_obj_sphere(name) {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    fn hide_objects(&mut self, ids: &[usize]) {
+        for &oi in ids {
+            let center = self.scene.object_bounds(oi).center();
+            if let Some(o) = self.scene.objects.get_mut(oi) {
+                o.visible_camera = false;
+                o.casts_shadow = false;
+                o.is_hero = false;
+                o.set_transform(Mat4 {
+                    cols: [
+                        [0.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, 0.0],
+                        [center.x, center.y, center.z, 1.0],
+                    ],
+                });
+            }
+        }
     }
 
     fn resolve_bounds(&self, ident: Option<&str>) -> jolteon_ir::Aabb {

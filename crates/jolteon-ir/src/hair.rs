@@ -6,7 +6,7 @@
 //! radial `normal` encodes the exact cross-fiber offset `h = sin(gamma_o)` from any view/light
 //! angle, and whose `uv = [u_along, strand_seed]` carries root-to-tip parameter & per-strand hash.
 
-use crate::{Mesh, Vec2, Vec3, PI, TAU};
+use crate::{Mat4, Mesh, Vec2, Vec3, PI, TAU};
 
 /// Native 3D hair strand curve set (polylines with per-vertex fiber radius in Z-up meters).
 #[derive(Clone, Debug, Default)]
@@ -276,8 +276,8 @@ impl HairGroom {
                 let r_xy = (1.0 - z_n * z_n).max(0.0).sqrt();
                 let x_n = r_xy * phi.cos();
                 let y_n = r_xy * phi.sin();
-                // Front face is -Y: hairline curves down slightly at temples, higher across center forehead
-                let front_cut = 0.48 - 0.12 * (x_n * x_n);
+                // Front face is -Y: clean forehead hairline above brow ridge, wrapping softly down temples
+                let front_cut = 0.46 - 0.12 * (x_n * x_n);
                 if y_n < -0.10 && z_n < front_cut {
                     continue;
                 }
@@ -302,11 +302,12 @@ impl HairGroom {
             let total_len = (cfg.length * len_scale).max(0.015);
             let step = total_len / segs as f32;
             let rel0 = root - center;
-            // Parting side: strands left/right of `part_x` sweep smoothly away from the part line
-            let side = if rel0.x >= cfg.part_x { 1.0f32 } else { -1.0f32 };
+            // Parting side: soft jitter around `part_x` avoids a wide synthetic bald part triangle
+            let part_jit = (hash_f01(frizz_seed, 53) - 0.5) * 0.008;
+            let side = if rel0.x >= cfg.part_x + part_jit { 1.0f32 } else { -1.0f32 };
             let mut p = root;
-            // Initial lift off scalp + lateral sweep away from part line
-            let mut dir = (n_root * 0.42 + Vec3::new(side * 0.55, 0.22, -0.30)).normalize();
+            // Initial lift off scalp + smooth lateral sweep away from part line
+            let mut dir = (n_root * 0.46 + Vec3::new(side * 0.48, 0.16, -0.34)).normalize();
             pts.push(p);
 
             for k in 1..=segs {
@@ -314,7 +315,8 @@ impl HairGroom {
                 // Gravity bends strand downward; gentle backward sweep keeps face clear
                 let rel = p - center;
                 let front_clear = if rel.y < 0.0 {
-                    Vec3::new(side * 0.45, 0.35, 0.0)
+                    let frontness = (-rel.y / ry).clamp(0.0, 1.0);
+                    Vec3::new(side * (0.65 + 0.65 * frontness), 0.42 + 0.45 * frontness, 0.0)
                 } else {
                     Vec3::ZERO
                 };
@@ -570,6 +572,312 @@ impl HairGroom {
         mesh.recompute_bounds();
         mesh
     }
+
+    /// Snap every strand's root point cleanly onto the closest surface triangle of `mesh`
+    /// (transformed by `xform`), and push any interior control points outside the surface by
+    /// `keep_outside` meters so eyebrows, eyelashes, and scalp hairs never float or sink into skin.
+    pub fn snap_to_surface(&mut self, mesh: &Mesh, xform: Mat4, root_offset: f32, keep_outside: f32) {
+        if self.points.is_empty() || mesh.indices.is_empty() {
+            return;
+        }
+        // Compute groom AABB + margin to pre-filter head triangles (typically ~200-500 tris!)
+        let mut gmin = Vec3::splat(1e30);
+        let mut gmax = Vec3::splat(-1e30);
+        for &p in &self.points {
+            gmin = gmin.min(p);
+            gmax = gmax.max(p);
+        }
+        let pad = Vec3::splat(0.035);
+        gmin = gmin - pad;
+        gmax = gmax + pad;
+
+        let mut tris: Vec<(Vec3, Vec3, Vec3, Vec3)> = Vec::new();
+        let cell_sz = 0.014f32;
+        let inv_cell = 1.0 / cell_sz;
+        let cell_of = |p: Vec3| -> (i32, i32, i32) {
+            (
+                (p.x * inv_cell).floor() as i32,
+                (p.y * inv_cell).floor() as i32,
+                (p.z * inv_cell).floor() as i32,
+            )
+        };
+        let mut grid: std::collections::HashMap<(i32, i32, i32), Vec<u32>> =
+            std::collections::HashMap::new();
+
+        for tri in &mesh.indices {
+            let a = xform.transform_point(mesh.positions[tri[0] as usize]);
+            let b = xform.transform_point(mesh.positions[tri[1] as usize]);
+            let c = xform.transform_point(mesh.positions[tri[2] as usize]);
+            let tmin = a.min(b).min(c);
+            let tmax = a.max(b).max(c);
+            if tmax.x < gmin.x || tmin.x > gmax.x || tmax.y < gmin.y || tmin.y > gmax.y || tmax.z < gmin.z || tmin.z > gmax.z {
+                continue;
+            }
+            let fnrm = (b - a).cross(c - a).try_normalize().unwrap_or(Vec3::Z);
+            let tid = tris.len() as u32;
+            tris.push((a, b, c, fnrm));
+            let c0 = cell_of(tmin);
+            let c1 = cell_of(tmax);
+            for cz in c0.2..=c1.2 {
+                for cy in c0.1..=c1.1 {
+                    for cx in c0.0..=c1.0 {
+                        grid.entry((cx, cy, cz)).or_default().push(tid);
+                    }
+                }
+            }
+        }
+        if tris.is_empty() {
+            return;
+        }
+
+        let closest_on_tri = |p: Vec3, a: Vec3, b: Vec3, c: Vec3| -> Vec3 {
+            let ab = b - a;
+            let ac = c - a;
+            let ap = p - a;
+            let d1 = ab.dot(ap);
+            let d2 = ac.dot(ap);
+            if d1 <= 0.0 && d2 <= 0.0 {
+                return a;
+            }
+            let bp = p - b;
+            let d3 = ab.dot(bp);
+            let d4 = ac.dot(bp);
+            if d3 >= 0.0 && d4 <= d3 {
+                return b;
+            }
+            let vc = d1 * d4 - d3 * d2;
+            if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+                let v = d1 / (d1 - d3).max(1e-12);
+                return a + ab * v;
+            }
+            let cp = p - c;
+            let d5 = ab.dot(cp);
+            let d6 = ac.dot(cp);
+            if d6 >= 0.0 && d5 <= d6 {
+                return c;
+            }
+            let vb = d5 * d2 - d1 * d6;
+            if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+                let w = d2 / (d2 - d6).max(1e-12);
+                return a + ac * w;
+            }
+            let va = d3 * d6 - d5 * d4;
+            if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+                let w = (d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-12);
+                return b + (c - b) * w;
+            }
+            let denom = 1.0 / (va + vb + vc).max(1e-12);
+            let v = vb * denom;
+            let w = vc * denom;
+            a + ab * v + ac * w
+        };
+
+        let nearest_surf = |p: Vec3, radius_cells: i32| -> (Vec3, Vec3, f32) {
+            let mut best_d2 = 1e30f32;
+            let mut best_q = p;
+            let mut best_n = Vec3::Z;
+            let (cx0, cy0, cz0) = cell_of(p);
+            for dz in -radius_cells..=radius_cells {
+                for dy in -radius_cells..=radius_cells {
+                    for dx in -radius_cells..=radius_cells {
+                        if let Some(bucket) = grid.get(&(cx0 + dx, cy0 + dy, cz0 + dz)) {
+                            for &tid in bucket {
+                                let (a, b, c, fnrm) = tris[tid as usize];
+                                let q = closest_on_tri(p, a, b, c);
+                                let d2 = (p - q).len_sq();
+                                if d2 < best_d2 {
+                                    best_d2 = d2;
+                                    best_q = q;
+                                    best_n = fnrm;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (best_q, best_n, best_d2.sqrt())
+        };
+
+        let n_strands = self.num_strands();
+        for s in 0..n_strands {
+            let a = self.strand_starts[s] as usize;
+            let b = self.strand_starts[s + 1] as usize;
+            if b <= a {
+                continue;
+            }
+            let (q0, n0, d0) = nearest_surf(self.points[a], 2);
+            if d0 < 0.032 {
+                let delta = (q0 + n0 * root_offset) - self.points[a];
+                for p in &mut self.points[a..b] {
+                    *p = *p + delta;
+                }
+            }
+            if keep_outside > 0.0 {
+                for p in &mut self.points[(a + 1)..b] {
+                    let (q, n, d) = nearest_surf(*p, 1);
+                    let signed = (*p - q).dot(n);
+                    if d < 0.015 && signed < keep_outside {
+                        *p = q + n * keep_outside;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Generate anatomical arched human eyebrows (left + right) from eye center landmarks.
+    /// Face forward axis is derived automatically as `(left_eye - right_eye).cross(Vec3::Z)`.
+    pub fn eyebrows(
+        name: impl Into<String>,
+        left_eye: Vec3,
+        right_eye: Vec3,
+        eye_r: f32,
+        strands_per_brow: usize,
+        seed: u32,
+    ) -> Self {
+        let mut g = Self { name: name.into(), ..Default::default() };
+        let r = eye_r.max(0.008);
+        let side_l = (left_eye - right_eye).try_normalize().unwrap_or(Vec3::X);
+        let up = Vec3::Z;
+        let fwd = side_l.cross(up).try_normalize().unwrap_or(Vec3::new(0.0, -1.0, 0.0));
+        let count = strands_per_brow.clamp(32, 3000);
+        let segs = 4usize;
+
+        for (side_idx, &(eye_c, sgn)) in [(left_eye, 1.0f32), (right_eye, -1.0f32)].iter().enumerate() {
+            let outward = side_l * sgn;
+            for i in 0..count {
+                let id = (side_idx as u32) * 100_000 + i as u32 + seed.wrapping_mul(7919);
+                let u_t = (i as f32 + hash_f01(id, 1)) / count as f32;
+                // Slightly denser in medial/mid brow than outer tail
+                let t = u_t.powf(0.86);
+                let v_rand = hash_f01(id, 2) * 2.0 - 1.0; // -1..+1 across vertical band
+
+                // Lateral span from inner glabella (-1.05*r) to full outer orbital tail (+1.85*r)
+                let lat = r * (-1.05 + 2.90 * t);
+                // Natural supraorbital arch cleanly above upper eyelid crease
+                let arch = r * (1.26 + 0.34 * (1.0 - ((t - 0.62) / 0.62).powi(2)).max(0.0) - 0.22 * (t - 0.68).max(0.0));
+                // Soft fuller band thickness tapering cleanly at medial head and lateral tail
+                let med_taper = (t / 0.14).clamp(0.50, 1.0);
+                let half_h = r * (0.44 * med_taper * (1.0 - 0.52 * t * t)).max(0.11);
+                let z_off = arch + v_rand * half_h;
+                // Wrap smoothly back along forehead curvature toward temple
+                let y_off = r * (1.18 - 0.56 * t * t);
+
+                let root = eye_c + outward * lat + up * z_off + fwd * y_off;
+
+                // Anatomical growth angle: medial points up/out, mid sweeps laterally, tail sweeps out/down
+                let ang_up = if t < 0.22 {
+                    0.75 - 2.3 * t
+                } else {
+                    0.22 * (0.55 - t) - 0.30 * v_rand
+                };
+                let ang_out = 0.74 + 0.28 * t;
+                let ang_fwd = 0.22 - 0.40 * t;
+                let dir = (outward * ang_out + up * ang_up + fwd * ang_fwd
+                    + Vec3::new(
+                        (hash_f01(id, 3) - 0.5) * 0.16,
+                        (hash_f01(id, 4) - 0.5) * 0.10,
+                        (hash_f01(id, 5) - 0.5) * 0.16,
+                    ))
+                    .normalize();
+
+                let len = r * (0.52 + 0.28 * (1.0 - (t - 0.45).abs()) + 0.20 * (hash_f01(id, 6) - 0.5));
+                let root_rad = 0.000145 * (0.82 + 0.36 * hash_f01(id, 7));
+                let tip_rad = 0.000035;
+
+                let mut pts = Vec::with_capacity(segs + 1);
+                let mut rads = Vec::with_capacity(segs + 1);
+                for k in 0..=segs {
+                    let s = k as f32 / segs as f32;
+                    // Gentle natural lay-down curve hugging brow skin
+                    let p = root + dir * (len * s) - fwd * (len * 0.16 * s * s);
+                    pts.push(p);
+                    rads.push(root_rad * (1.0 - s) + tip_rad * s);
+                }
+                g.push_strand(&pts, &rads, hash_f01(id, 8));
+            }
+        }
+        g
+    }
+
+    /// Generate anatomical curved upper and lower human eyelashes around left + right eye landmarks.
+    pub fn eyelashes(
+        name: impl Into<String>,
+        left_eye: Vec3,
+        right_eye: Vec3,
+        eye_r: f32,
+        strands_per_eye: usize,
+        seed: u32,
+    ) -> Self {
+        let mut g = Self { name: name.into(), ..Default::default() };
+        let r = eye_r.max(0.008);
+        let side_l = (left_eye - right_eye).try_normalize().unwrap_or(Vec3::X);
+        let up = Vec3::Z;
+        let fwd = side_l.cross(up).try_normalize().unwrap_or(Vec3::new(0.0, -1.0, 0.0));
+        let n_upper = (strands_per_eye.clamp(24, 600) * 7) / 10;
+        let n_lower = strands_per_eye.clamp(24, 600) - n_upper;
+        let segs = 4usize;
+
+        for (side_idx, &(eye_c, sgn)) in [(left_eye, 1.0f32), (right_eye, -1.0f32)].iter().enumerate() {
+            let outward = side_l * sgn;
+            // Upper eyelid fringe: micro-clumped organic lash tufts, longer laterally, smooth S-curl
+            for i in 0..n_upper {
+                let id = (side_idx as u32) * 50_000 + i as u32 + seed.wrapping_mul(3571);
+                let clump_id = i / 4;
+                let clump_t = (clump_id as f32 + 0.5) / ((n_upper / 4).max(1) as f32);
+                let t = (i as f32 + 0.5 + (hash_f01(id, 1) - 0.5) * 0.75) / n_upper as f32;
+                let lat = r * (-0.82 + 1.68 * t);
+                let arc = (t * PI).sin().max(0.0);
+                let z_off = r * (0.04 + 0.34 * arc.powf(0.85));
+                let y_off = (r * r - (lat * 0.85).powi(2) - z_off * z_off).max(0.0).sqrt() + 0.0010;
+                let root = eye_c + outward * lat + up * z_off + fwd * y_off;
+
+                // Converge slightly toward local 4-lash clump center so lashes look natural, not comb teeth
+                let clump_pull = (clump_t - t) * 1.8;
+                let fan_out = (t - 0.32) * 0.52 + clump_pull;
+                let len = r * (0.36 + 0.34 * (t * 0.85 + 0.15) * arc.powf(0.4)) * (0.76 + 0.42 * hash_f01(id, 2));
+                let r0 = 0.000082;
+                let r1 = 0.000018;
+                let mut pts = Vec::with_capacity(segs + 1);
+                let mut rads = Vec::with_capacity(segs + 1);
+                for k in 0..=segs {
+                    let s = k as f32 / segs as f32;
+                    let d = (fwd * (1.0 - 0.36 * s * s) + up * (-0.18 + 1.05 * s * s) + outward * (fan_out + 0.16 * s)).normalize();
+                    let prev = if k == 0 { root } else { pts[k - 1] };
+                    let p = if k == 0 { root } else { prev + d * (len / segs as f32) };
+                    pts.push(p);
+                    rads.push(r0 * (1.0 - s) + r1 * s);
+                }
+                g.push_strand(&pts, &rads, hash_f01(id, 3));
+            }
+            // Lower eyelid fringe: sparser, shorter, delicate downward curl
+            for i in 0..n_lower {
+                let id = (side_idx as u32) * 50_000 + 25_000 + i as u32 + seed.wrapping_mul(3571);
+                let t = (i as f32 + 0.5 + (hash_f01(id, 1) - 0.5) * 0.75) / n_lower as f32;
+                let lat = r * (-0.72 + 1.48 * t);
+                let arc = (t * PI).sin().max(0.0);
+                let z_off = -r * (0.08 + 0.22 * arc.powf(0.9));
+                let y_off = (r * r - (lat * 0.85).powi(2) - z_off * z_off).max(0.0).sqrt() + 0.0009;
+                let root = eye_c + outward * lat + up * z_off + fwd * y_off;
+
+                let fan_out = (t - 0.40) * 0.42 + (hash_f01(id, 4) - 0.5) * 0.18;
+                let len = r * (0.20 + 0.13 * arc) * (0.75 + 0.42 * hash_f01(id, 2));
+                let r0 = 0.000062;
+                let r1 = 0.000016;
+                let mut pts = Vec::with_capacity(segs + 1);
+                let mut rads = Vec::with_capacity(segs + 1);
+                for k in 0..=segs {
+                    let s = k as f32 / segs as f32;
+                    let d = (fwd * (1.0 - 0.35 * s) - up * (0.25 + 0.55 * s) + outward * fan_out).normalize();
+                    let prev = if k == 0 { root } else { pts[k - 1] };
+                    let p = if k == 0 { root } else { prev + d * (len / segs as f32) };
+                    pts.push(p);
+                    rads.push(r0 * (1.0 - s) + r1 * s);
+                }
+                g.push_strand(&pts, &rads, hash_f01(id, 3));
+            }
+        }
+        g
+    }
 }
 
 /// Build an anatomical multi-part human eye (sclera, concave fibrous iris disc, dark pupil,
@@ -577,6 +885,18 @@ impl HairGroom {
 /// Eye looks toward `-Y`, centered at `Vec3::ZERO`, eyeball radius `eye_r` (default `0.012 m`).
 pub fn build_anatomical_eye_meshes(
     eye_r: f32,
+    sclera_mat: u32,
+    iris_mat: u32,
+    cornea_mat: u32,
+    pupil_mat: u32,
+) -> (Mesh, Mesh, Mesh, Mesh) {
+    build_anatomical_eye_meshes_ex(eye_r, 0.34, sclera_mat, iris_mat, cornea_mat, pupil_mat)
+}
+
+/// Extended anatomical human eye builder with configurable pupil aperture ratio (`0.18..0.60`).
+pub fn build_anatomical_eye_meshes_ex(
+    eye_r: f32,
+    pupil_ratio: f32,
     sclera_mat: u32,
     iris_mat: u32,
     cornea_mat: u32,
@@ -626,7 +946,7 @@ pub fn build_anatomical_eye_meshes(
     let mut iris = Mesh { name: "eye_iris".into(), ..Default::default() };
     let rings_i = 16usize;
     let segs_i = 64usize;
-    let pupil_r = limbus_rad * 0.34;
+    let pupil_r = limbus_rad * pupil_ratio.clamp(0.18, 0.62);
     for i in 0..=rings_i {
         let v = i as f32 / rings_i as f32; // 0 = pupil edge, 1 = limbus
         let rad = pupil_r + (limbus_rad * 1.035 - pupil_r) * v;

@@ -890,6 +890,7 @@ struct Surface {
     float2 uv;
     float3 base_color;
     float roughness;
+    float diffuse_roughness;
     float alpha_x;
     float alpha_y;
     float metalness;
@@ -1108,7 +1109,8 @@ inline Surface resolve_surface(
     sp.transmission_depth = as_type<float>(m.shader_range.z);
     sp.fuzz_col = m.fuzz_col_w.xyz;
     sp.fuzz_w = m.fuzz_col_w.w;
-    sp.fuzz_r = max(0.05f, as_type<float>(m.shader_range.w));
+    sp.fuzz_r = max(0.05f, float(m.shader_range.w & 0xFFFFu) * (1.0f / 65535.0f));
+    sp.diffuse_roughness = clamp(float(m.shader_range.w >> 16u) * (1.0f / 65535.0f), 0.0f, 1.0f);
     sp.sss_radius = max(m.sss_params.xyz, float3(0.0f));
     sp.sss_w = clamp(m.sss_params.w, 0.0f, 1.0f);
     sp.sss_aniso = clamp(m.specular_color.w, -0.9f, 0.9f);
@@ -2413,6 +2415,35 @@ inline bool eval_rough_transmission_gpu(Surface sp, float3 wo, float3 wi,
     return true;
 }
 
+/// Portsmouth, Kutz & Hill (JCGT 2025) Energy-Preserving Oren-Nayar (EON) rough diffuse BRDF.
+inline float3 eval_eon_diffuse_gpu(float3 albedo, float roughness, float3 n, float3 wi, float3 wo) {
+    float r = clamp(roughness, 0.0f, 1.0f);
+    if (r < 1e-4f) return albedo * INV_PI;
+    float mu_i = clamp(dot(n, wi), 1e-5f, 1.0f);
+    float mu_o = clamp(dot(n, wo), 1e-5f, 1.0f);
+    const float C1 = 0.5f - 2.0f / (3.0f * PI);
+    const float C2 = 2.0f / 3.0f - 28.0f / (15.0f * PI);
+    float af = 1.0f / (1.0f + C1 * r);
+    float bf = r * af;
+    float s = dot(wi, wo) - mu_i * mu_o;
+    float t = (s > 0.0f) ? (1.0f / max(mu_i, mu_o)) : 1.0f;
+    float f_ss = INV_PI * af * (1.0f + r * s * t);
+
+    float xi = clamp(1.0f - mu_i, 0.0f, 1.0f);
+    float xo = clamp(1.0f - mu_o, 0.0f, 1.0f);
+    float gi = xi * (0.0571085289f + xi * (0.491881867f + xi * (-0.332181442f + xi * 0.0714429953f)));
+    float go = xo * (0.0571085289f + xo * (0.491881867f + xo * (-0.332181442f + xo * 0.0714429953f)));
+    float e_i = af + bf * gi;
+    float e_o = af + bf * go;
+    float e_avg = af + C2 * bf;
+
+    float ms_num = max(1.0f - e_i, 0.0f) * max(1.0f - e_o, 0.0f);
+    float ms_den = max(1.0f - e_avg, 1e-5f);
+    float ms_factor = e_avg * INV_PI * (ms_num / ms_den);
+    float3 denom = max(float3(1.0f) - albedo * (1.0f - e_avg), float3(1e-4f));
+    return albedo * f_ss + (albedo * albedo / denom) * ms_factor;
+}
+
 inline void eval_bsdf_pbr_split(Surface sp, float3 wo, float3 wi, thread float3& out_diff, thread float3& out_spec) {
     float ndl = dot(sp.n, wi);
     float ndv = max(dot(sp.n, wo), 0.01f);
@@ -2530,7 +2561,7 @@ inline void eval_bsdf_pbr_split(Surface sp, float3 wo, float3 wi, thread float3&
     float sss_sub = (sp.sss_walk_active && sp.front && (sp.material_flags & 4u) == 0u) ? sp.sss_w : 0.0f;
     float3 kd = t_sub * (1.0f - sp.metalness) * (1.0f - sp.trans_w) * (1.0f - sp.diff_trans_w) * (1.0f - sss_sub);
     float3 mb_ao = multi_bounce_ao_gpu(sp.base_color, sp.micro_ao);
-    float3 diff = sp.base_color * (kd * INV_PI) * mb_ao;
+    float3 diff = eval_eon_diffuse_gpu(sp.base_color, sp.diffuse_roughness, sp.n, wi, wo) * kd * mb_ao;
     out_diff = diff * coat_atten * coat_darken + sheen;
     out_spec = spec * coat_atten + coat;
 }

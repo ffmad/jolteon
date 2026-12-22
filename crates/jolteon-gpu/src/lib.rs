@@ -1943,9 +1943,9 @@ mod imp {
             }
             if cfg.denoise == DenoiseMode::Oidn {
                 let result = if let Some(raw) = full_aperture.as_deref() {
-                    super::defocus::denoise_oidn(raw, &mut buffers, &scene.camera)
+                    super::defocus::denoise_oidn(raw, &mut buffers, &scene.camera, cfg.denoise_light_groups)
                 } else {
-                    jolteon_cpu::oidn::denoise_buffers(&mut buffers)
+                    jolteon_cpu::oidn::denoise_buffers_with_lgs(&mut buffers, cfg.denoise_light_groups)
                 };
                 match result {
                     Ok(label) => {
@@ -4036,7 +4036,6 @@ mod tests {
         let mut white_l = Material::preset("matte");
         white_l.name = "mat_left".into();
         white_l.pbr.base_color = [0.85, 0.85, 0.85];
-        white_l.pbr.base_diffuse_roughness = 0.0;
         white_l.pbr.specular_weight = 0.0;
         white_l.pbr.recompute_flags();
         let ml = sc.add_material(white_l);
@@ -4044,7 +4043,6 @@ mod tests {
         let mut white_r = Material::preset("matte");
         white_r.name = "mat_right".into();
         white_r.pbr.base_color = [0.85, 0.85, 0.85];
-        white_r.pbr.base_diffuse_roughness = 0.0;
         white_r.pbr.specular_weight = 0.0;
         white_r.pbr.recompute_flags();
         let mr = sc.add_material(white_r);
@@ -4168,5 +4166,85 @@ mod tests {
         rb_z /= rbn.max(1) as f32;
         eprintln!("ShadowLink counterfactual GPU right_blue: excluded={:.4} blocked={:.4}", right_g.z, rb_z);
         assert!(rb_z < 0.03, "GPU blocker must shadow right ball when shadow_link_mask=ALL: {rb_z}");
+    }
+
+    #[test]
+    fn gpu_cpu_parity_eon_rough_diffuse() {
+        let Some(ctx) = GpuContext::new().ok() else {
+            return;
+        };
+        let mut sc = Scene::default();
+        sc.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+        sc.env.exposure_ev = 0.0;
+
+        let mut rough_m = Material::preset("clay");
+        rough_m.pbr.base_color = [0.82, 0.68, 0.56];
+        rough_m.pbr.base_diffuse_roughness = 0.85;
+        rough_m.pbr.specular_weight = 0.0;
+        rough_m.pbr.recompute_flags();
+        let mr = sc.add_material(rough_m);
+
+        let mut smooth_m = Material::preset("clay");
+        smooth_m.pbr.base_color = [0.82, 0.68, 0.56];
+        smooth_m.pbr.base_diffuse_roughness = 0.0;
+        smooth_m.pbr.specular_weight = 0.0;
+        smooth_m.pbr.recompute_flags();
+        let ms = sc.add_material(smooth_m);
+
+        let sph = sc.add_mesh(jolteon_cpu::fixtures::make_sphere("sph", 0.35, 32, 24));
+        let mut o_r = SceneObject::new(1, "eon_ball", sph);
+        o_r.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(-0.45, 0.0, 0.0)));
+        o_r.material_override = Some(mr);
+        sc.objects.push(o_r);
+
+        let mut o_s = SceneObject::new(2, "lambert_ball", sph);
+        o_s.set_transform(jolteon_ir::Mat4::from_translation(Vec3::new(0.45, 0.0, 0.0)));
+        o_s.material_override = Some(ms);
+        sc.objects.push(o_s);
+
+        // Retro-reflective + side light so EON retro-reflection and flattened terminator clearly diverge from Lambert
+        sc.lights.push(jolteon_ir::Light::point(
+            "front_retro",
+            Vec3::new(0.0, -1.8, 0.2),
+            Vec3::ONE,
+            85.0,
+            0.05,
+        ));
+        sc.camera.pos = Vec3::new(0.0, -2.2, 0.0);
+        sc.camera.target = Vec3::ZERO;
+        sc.camera.fov_y_deg = 34.0;
+
+        let mut cfg = RenderConfig::default();
+        cfg.width = 64;
+        cfg.height = 48;
+        cfg.spp = 96;
+        cfg.max_bounces = 2;
+        cfg.denoise = jolteon_ir::DenoiseMode::Off;
+
+        let gpu = render_scene_gpu(&ctx, &sc, &cfg).expect("gpu eon render");
+        let cpu = jolteon_cpu::render_scene(&sc, &cfg);
+
+        let avg_obj = |buf: &jolteon_cpu::postfx::RenderBuffers, oid: u32| {
+            let mut s = Vec3::ZERO;
+            let mut n = 0u32;
+            for i in 0..(64 * 48) {
+                if buf.obj_id[i] == oid {
+                    s += buf.beauty[i];
+                    n += 1;
+                }
+            }
+            s * (1.0 / n.max(1) as f32)
+        };
+        let gr = avg_obj(&gpu.buffers, 1);
+        let cr = avg_obj(&cpu.buffers, 1);
+        let gs = avg_obj(&gpu.buffers, 2);
+        let cs = avg_obj(&cpu.buffers, 2);
+        let rel_r = (gr.x - cr.x).abs() / cr.x.max(1e-4);
+        let rel_s = (gs.x - cs.x).abs() / cs.x.max(1e-4);
+        eprintln!("EON parity: rough GPU={gr:?} CPU={cr:?} ({:.2}%) | lambert GPU={gs:?} CPU={cs:?} ({:.2}%)", rel_r * 100.0, rel_s * 100.0);
+        // Retro-reflective EON ball must be measurably brighter than Lambert under front-aligned light
+        assert!(gr.x > gs.x * 1.04, "GPU EON ball should show retro-reflective lift over Lambert: {gr:?} vs {gs:?}");
+        assert!(rel_r < 0.025, "GPU vs CPU EON rough diffuse mismatch: {:.2}%", rel_r * 100.0);
+        assert!(rel_s < 0.025, "GPU vs CPU Lambert diffuse mismatch: {:.2}%", rel_s * 100.0);
     }
 }

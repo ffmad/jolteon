@@ -108,7 +108,7 @@ pub struct InstancedScenePlan {
 #[derive(Clone, Copy, Debug)]
 pub struct GpuMaterial {
     pub specular_color: [f32; 4],     // rgb, sss_anisotropy (-0.9..0.9)
-    pub shader_range: [u32; 4], // first instruction, count, transmission depth bits, fuzz_roughness bits
+    pub shader_range: [u32; 4], // first instruction, count, transmission depth bits, packed u16(fuzz_r) | (u16(diff_r)<<16)
     pub base_color_metal: [f32; 4],   // rgb, metalness
     pub spec_rough_ior_w: [f32; 4],   // roughness, ior, spec_weight, coat_weight
     pub trans_col_w: [f32; 4],        // trans_rgb, trans_weight
@@ -1211,7 +1211,8 @@ pub fn pack_scene_metadata_only(
                 offset,
                 count as u32,
                 p.transmission_depth.to_bits(),
-                p.fuzz_roughness.to_bits(),
+                ((p.fuzz_roughness.clamp(0.0, 1.0) * 65535.0).round() as u32)
+                    | (((p.base_diffuse_roughness.clamp(0.0, 1.0) * 65535.0).round() as u32) << 16),
             ],
             base_color_metal: [p.base_color[0], p.base_color[1], p.base_color[2], p.base_metalness],
             spec_rough_ior_w: [

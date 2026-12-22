@@ -317,6 +317,12 @@ mod imp {
     }
 
     pub fn denoise_buffers(buf: &mut RenderBuffers) -> Result<&'static str, String> {
+        denoise_buffers_with_lgs(buf, false)
+    }
+
+    /// Denoise `buf.beauty` (and optionally every `buf.light_groups[g]` layer reusing the exact
+    /// same uploaded `albedo` + `normal` guide buffers on GPU/CPU with zero session rebuild).
+    pub fn denoise_buffers_with_lgs(buf: &mut RenderBuffers, denoise_lgs: bool) -> Result<&'static str, String> {
         let api = load_api()?;
         let w = buf.width as usize;
         let h = buf.height as usize;
@@ -396,6 +402,47 @@ mod imp {
                 if b.is_finite() { b.max(0.0) } else { 0.0 },
             );
         }
+
+        if denoise_lgs && !buf.light_groups.is_empty() {
+            // Reuse the already-uploaded albedo & normal guide buffers for each additive Light Group AOV!
+            for lg in &mut buf.light_groups {
+                if lg.len() < n {
+                    continue;
+                }
+                let mut energy = 0.0f32;
+                for i in 0..n {
+                    let c = lg[i];
+                    let o = i * 3;
+                    let rx = if c.x.is_finite() { c.x.max(0.0) } else { 0.0 };
+                    let gx = if c.y.is_finite() { c.y.max(0.0) } else { 0.0 };
+                    let bx = if c.z.is_finite() { c.z.max(0.0) } else { 0.0 };
+                    sess.scratch_color[o] = rx;
+                    sess.scratch_color[o + 1] = gx;
+                    sess.scratch_color[o + 2] = bx;
+                    energy += rx + gx + bx;
+                }
+                if energy <= 1e-6 {
+                    continue;
+                }
+                unsafe {
+                    (api.write_buffer)(sess.buf_color, 0, bytes, sess.scratch_color.as_ptr() as *const c_void);
+                    (api.execute_filter)(sess.filter);
+                    (api.read_buffer)(sess.buf_out, 0, bytes, sess.scratch_out.as_mut_ptr() as *mut c_void);
+                }
+                check_err(api, sess.device)?;
+                for i in 0..n {
+                    let o = i * 3;
+                    let r = sess.scratch_out[o];
+                    let g = sess.scratch_out[o + 1];
+                    let b = sess.scratch_out[o + 2];
+                    lg[i] = Vec3::new(
+                        if r.is_finite() { r.max(0.0) } else { 0.0 },
+                        if g.is_finite() { g.max(0.0) } else { 0.0 },
+                        if b.is_finite() { b.max(0.0) } else { 0.0 },
+                    );
+                }
+            }
+        }
         Ok(sess.backend)
     }
 }
@@ -409,9 +456,12 @@ mod imp {
     pub fn denoise_buffers(_buf: &mut RenderBuffers) -> Result<&'static str, String> {
         Err("OIDN runtime loader is not supported on this target".into())
     }
+    pub fn denoise_buffers_with_lgs(_buf: &mut RenderBuffers, _denoise_lgs: bool) -> Result<&'static str, String> {
+        Err("OIDN runtime loader is not supported on this target".into())
+    }
 }
 
-pub use imp::{denoise_buffers, is_available};
+pub use imp::{denoise_buffers, denoise_buffers_with_lgs, is_available};
 
 #[cfg(test)]
 mod tests {

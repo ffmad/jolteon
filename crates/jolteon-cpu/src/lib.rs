@@ -97,7 +97,7 @@ pub fn render_scene_with_cache(
 
     if cfg.engine == RenderEngineKind::Path {
         if cfg.denoise == jolteon_ir::DenoiseMode::Oidn {
-            if let Err(e) = oidn::denoise_buffers(&mut buffers) {
+            if let Err(e) = oidn::denoise_buffers_with_lgs(&mut buffers, cfg.denoise_light_groups) {
                 eprintln!("WARN [oidn]: {e}; falling back to Atrous5x5");
                 postfx::denoise_atrous(&mut buffers, jolteon_ir::DenoiseMode::Atrous5x5);
             }

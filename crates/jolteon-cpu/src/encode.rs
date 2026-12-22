@@ -5,8 +5,8 @@
 //! - Pure-Rust OpenEXR 2.0 single-part scanline writer (`f16` RGBA/albedo/normal + `f32` Z + Cryptomatte)
 //! - Contact-sheet image composer (`turn6`, `4view`, `light_matrix`).
 
-use crate::postfx::RenderBuffers;
-use jolteon_ir::{cryptomatte_hash_f32, f32_to_f16, Scene};
+use crate::postfx::{resolve_to_rgba8, RenderBuffers};
+use jolteon_ir::{cryptomatte_hash_f32, f32_to_f16, Scene, ToneMapper, Vec3};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CRC-32 & Adler-32
@@ -1256,6 +1256,305 @@ pub fn encode_openexr(buf: &RenderBuffers, scene: &Scene) -> Vec<u8> {
     out
 }
 
+/// Convert IEEE-754 binary16 half-float bits to `f32`.
+#[inline]
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let mant = (h & 0x3FF) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = mant;
+        let mut e = 127i32 - 14;
+        while (m & 0x400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x3FF;
+        f32::from_bits(sign | ((e as u32) << 23) | (m << 13))
+    } else if exp == 31 {
+        f32::from_bits(sign | (0xFF << 23) | (mant << 13))
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+/// Decoded OpenEXR 2.0 multi-layer beauty + additive Light Group AOVs for zero-retrace relighting.
+#[derive(Clone, Debug)]
+pub struct ExrLightGroups {
+    pub width: u32,
+    pub height: u32,
+    pub beauty: Vec<Vec3>,
+    pub alpha: Vec<f32>,
+    pub group_names: Vec<String>,
+    pub groups: Vec<Vec<Vec3>>,
+}
+
+/// Per-group linear gain and RGB tint adjustment for `relight_openexr`.
+#[derive(Clone, Debug)]
+pub struct RelightRule {
+    pub group: String,
+    pub gain: f32,
+    pub tint: Vec3,
+}
+
+/// Decode a single-part uncompressed OpenEXR 2.0 file written by `encode_openexr`,
+/// extracting linear `RGBA` plus every `LightGroup_<name>.{R,G,B}` channel layer.
+pub fn decode_openexr_light_groups(bytes: &[u8]) -> Result<ExrLightGroups, String> {
+    if bytes.len() < 16 || &bytes[0..4] != &[0x76, 0x2f, 0x31, 0x01] {
+        return Err("not a valid OpenEXR file (bad magic)".into());
+    }
+    let mut pos = 8usize;
+    let mut channels: Vec<(String, u32)> = Vec::new();
+    let mut data_window: Option<(i32, i32, i32, i32)> = None;
+    let mut compression: u8 = 0;
+
+    let read_cstr = |b: &[u8], p: &mut usize| -> Result<String, String> {
+        let start = *p;
+        while *p < b.len() && b[*p] != 0 {
+            *p += 1;
+        }
+        if *p >= b.len() {
+            return Err("truncated OpenEXR header string".into());
+        }
+        let s = String::from_utf8_lossy(&b[start..*p]).into_owned();
+        *p += 1;
+        Ok(s)
+    };
+
+    while pos < bytes.len() {
+        if bytes[pos] == 0 {
+            pos += 1;
+            break;
+        }
+        let attr_name = read_cstr(bytes, &mut pos)?;
+        let _attr_type = read_cstr(bytes, &mut pos)?;
+        if pos + 4 > bytes.len() {
+            return Err("truncated OpenEXR attribute length".into());
+        }
+        let attr_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + attr_len > bytes.len() {
+            return Err(format!("truncated OpenEXR attribute '{attr_name}'"));
+        }
+        let val = &bytes[pos..pos + attr_len];
+        pos += attr_len;
+
+        match attr_name.as_str() {
+            "channels" => {
+                let mut cp = 0usize;
+                while cp < val.len() && val[cp] != 0 {
+                    let cname = read_cstr(val, &mut cp)?;
+                    if cp + 16 > val.len() {
+                        return Err("truncated OpenEXR chlist entry".into());
+                    }
+                    let ptype = u32::from_le_bytes(val[cp..cp + 4].try_into().unwrap());
+                    cp += 16;
+                    channels.push((cname, ptype));
+                }
+            }
+            "dataWindow" if val.len() >= 16 => {
+                let x0 = i32::from_le_bytes(val[0..4].try_into().unwrap());
+                let y0 = i32::from_le_bytes(val[4..8].try_into().unwrap());
+                let x1 = i32::from_le_bytes(val[8..12].try_into().unwrap());
+                let y1 = i32::from_le_bytes(val[12..16].try_into().unwrap());
+                data_window = Some((x0, y0, x1, y1));
+            }
+            "compression" if !val.is_empty() => {
+                compression = val[0];
+            }
+            _ => {}
+        }
+    }
+
+    if compression != 0 {
+        return Err(format!("relight EXR decoder currently supports uncompressed OpenEXR (got compression={compression})"));
+    }
+    let (x0, y0, x1, y1) = data_window.ok_or("OpenEXR missing dataWindow")?;
+    if x1 < x0 || y1 < y0 {
+        return Err("invalid OpenEXR dataWindow".into());
+    }
+    let w = (x1 - x0 + 1) as usize;
+    let h = (y1 - y0 + 1) as usize;
+    let n = w * h;
+
+    let mut group_names: Vec<String> = Vec::new();
+    for (cname, _) in &channels {
+        if let Some(rest) = cname.strip_prefix("LightGroup_") {
+            if let Some((gname, _)) = rest.rsplit_once('.') {
+                if !group_names.iter().any(|g| g == gname) {
+                    group_names.push(gname.to_string());
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Dst {
+        Ignore,
+        Beauty(usize),
+        Alpha,
+        Group(usize, usize),
+    }
+
+    let mut ch_dsts: Vec<(u32, Dst)> = Vec::with_capacity(channels.len());
+    for (cname, ptype) in &channels {
+        let dst = match cname.as_str() {
+            "R" => Dst::Beauty(0),
+            "G" => Dst::Beauty(1),
+            "B" => Dst::Beauty(2),
+            "A" => Dst::Alpha,
+            other => {
+                if let Some(rest) = other.strip_prefix("LightGroup_") {
+                    if let Some((gname, comp)) = rest.rsplit_once('.') {
+                        let gi = group_names.iter().position(|g| g == gname);
+                        let ci = match comp { "R" => Some(0), "G" => Some(1), "B" => Some(2), _ => None };
+                        if let (Some(g), Some(c)) = (gi, ci) { Dst::Group(g, c) } else { Dst::Ignore }
+                    } else {
+                        Dst::Ignore
+                    }
+                } else {
+                    Dst::Ignore
+                }
+            }
+        };
+        ch_dsts.push((*ptype, dst));
+    }
+
+    if pos + h * 8 > bytes.len() {
+        return Err("truncated OpenEXR offset table".into());
+    }
+    let mut offsets = Vec::with_capacity(h);
+    for y in 0..h {
+        let off = u64::from_le_bytes(bytes[pos + y * 8..pos + y * 8 + 8].try_into().unwrap()) as usize;
+        offsets.push(off);
+    }
+
+    let mut beauty = vec![Vec3::ZERO; n];
+    let mut alpha = vec![1.0f32; n];
+    let mut groups: Vec<Vec<Vec3>> = (0..group_names.len()).map(|_| vec![Vec3::ZERO; n]).collect();
+
+    for &off in &offsets {
+        if off + 8 > bytes.len() {
+            return Err("truncated OpenEXR scanline header".into());
+        }
+        let y_coord = i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let data_size = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        let row_y = (y_coord - y0) as usize;
+        if row_y >= h || off + 8 + data_size > bytes.len() {
+            return Err("corrupt OpenEXR scanline bounds".into());
+        }
+        let mut rp = off + 8;
+        let row_base = row_y * w;
+        for &(ptype, dst) in &ch_dsts {
+            let elem_bytes = match ptype {
+                1 => 2usize,
+                0 | 2 => 4usize,
+                _ => return Err(format!("unsupported OpenEXR pixel type {ptype}")),
+            };
+            let span = w * elem_bytes;
+            if rp + span > off + 8 + data_size {
+                return Err("truncated OpenEXR scanline channel".into());
+            }
+            match dst {
+                Dst::Ignore => {}
+                Dst::Alpha => {
+                    for x in 0..w {
+                        let v = if ptype == 1 {
+                            f16_to_f32(u16::from_le_bytes(bytes[rp + x * 2..rp + x * 2 + 2].try_into().unwrap()))
+                        } else {
+                            f32::from_le_bytes(bytes[rp + x * 4..rp + x * 4 + 4].try_into().unwrap())
+                        };
+                        alpha[row_base + x] = v;
+                    }
+                }
+                Dst::Beauty(c) => {
+                    for x in 0..w {
+                        let v = if ptype == 1 {
+                            f16_to_f32(u16::from_le_bytes(bytes[rp + x * 2..rp + x * 2 + 2].try_into().unwrap()))
+                        } else {
+                            f32::from_le_bytes(bytes[rp + x * 4..rp + x * 4 + 4].try_into().unwrap())
+                        };
+                        let px = &mut beauty[row_base + x];
+                        if c == 0 { px.x = v; } else if c == 1 { px.y = v; } else { px.z = v; }
+                    }
+                }
+                Dst::Group(g, c) => {
+                    let gbuf = &mut groups[g];
+                    for x in 0..w {
+                        let v = if ptype == 1 {
+                            f16_to_f32(u16::from_le_bytes(bytes[rp + x * 2..rp + x * 2 + 2].try_into().unwrap()))
+                        } else {
+                            f32::from_le_bytes(bytes[rp + x * 4..rp + x * 4 + 4].try_into().unwrap())
+                        };
+                        let px = &mut gbuf[row_base + x];
+                        if c == 0 { px.x = v; } else if c == 1 { px.y = v; } else { px.z = v; }
+                    }
+                }
+            }
+            rp += span;
+        }
+    }
+
+    Ok(ExrLightGroups {
+        width: w as u32,
+        height: h as u32,
+        beauty,
+        alpha,
+        group_names,
+        groups,
+    })
+}
+
+/// Zero-retrace studio relighting from decoded OpenEXR additive Light Groups:
+/// combines `sum_g (L_g * gain_g * tint_g)` in linear HDR, then tonemaps to sRGB RGBA8.
+pub fn relight_openexr(
+    exr: &ExrLightGroups,
+    rules: &[RelightRule],
+    solo: Option<&str>,
+    mute: &[String],
+    exposure_ev: f32,
+    tm: ToneMapper,
+    transparent_bg: bool,
+) -> (Vec<Vec3>, Vec<u8>) {
+    let n = (exr.width as usize) * (exr.height as usize);
+    let mut combined = vec![Vec3::ZERO; n];
+    if exr.groups.is_empty() {
+        combined.copy_from_slice(&exr.beauty);
+    } else {
+        for (gi, gname) in exr.group_names.iter().enumerate() {
+            if let Some(s) = solo {
+                if gname != s {
+                    continue;
+                }
+            }
+            if mute.iter().any(|m| m == gname) {
+                continue;
+            }
+            let mut scale = Vec3::ONE;
+            for r in rules {
+                if r.group == *gname {
+                    scale = scale * (r.tint * r.gain);
+                }
+            }
+            if scale.x.abs() < 1e-7 && scale.y.abs() < 1e-7 && scale.z.abs() < 1e-7 {
+                continue;
+            }
+            let gbuf = &exr.groups[gi];
+            for i in 0..n {
+                combined[i] += gbuf[i] * scale;
+            }
+        }
+    }
+    let mut tmp = RenderBuffers::new(exr.width, exr.height, 0);
+    tmp.beauty = combined.clone();
+    tmp.alpha = exr.alpha.clone();
+    let rgba8 = resolve_to_rgba8(&tmp, tm, exposure_ev, false, transparent_bg);
+    (combined, rgba8)
+}
+
 /// Stitch a grid of equal-sized RGBA8 tiles into a single contact sheet PNG (`cols × rows`).
 pub fn compose_contact_sheet(tiles: &[Vec<u8>], tile_w: u32, tile_h: u32, cols: u32, rows: u32) -> Vec<u8> {
     let out_w = tile_w * cols;
@@ -1397,5 +1696,32 @@ mod tests {
         let (dw, dh, decoded) = decode_png_gray16(&png).expect("16-bit Grayscale PNG must decode cleanly");
         assert_eq!((dw, dh), (w, h));
         assert_eq!(decoded, gray16, "encode_png_gray16 must roundtrip bit-identically");
+    }
+
+    #[test]
+    fn openexr_light_groups_roundtrip_and_relight() {
+        let mut buf = RenderBuffers::new(8, 6, 0);
+        let sc = Scene::default();
+        buf.alloc_light_groups(vec!["key".into(), "rim".into()]);
+        for i in 0..48 {
+            buf.light_groups[0][i] = Vec3::new(0.4, 0.3, 0.2);
+            buf.light_groups[1][i] = Vec3::new(0.1, 0.2, 0.5);
+            buf.beauty[i] = buf.light_groups[0][i] + buf.light_groups[1][i];
+            buf.alpha[i] = 1.0;
+        }
+        let exr_bytes = encode_openexr(&buf, &sc);
+        let dec = decode_openexr_light_groups(&exr_bytes).expect("decode EXR light groups");
+        assert_eq!((dec.width, dec.height), (8, 6));
+        assert_eq!(dec.group_names, vec!["key".to_string(), "rim".to_string()]);
+        let rules = vec![
+            RelightRule { group: "key".into(), gain: 2.0, tint: Vec3::ONE },
+            RelightRule { group: "rim".into(), gain: 0.5, tint: Vec3::new(1.0, 0.5, 0.2) },
+        ];
+        let (lin, rgba) = relight_openexr(&dec, &rules, None, &[], 0.0, ToneMapper::Agx, false);
+        assert_eq!(rgba.len(), 8 * 6 * 4);
+        let p = lin[0];
+        assert!((p.x - 0.85).abs() < 2e-3 && (p.y - 0.65).abs() < 2e-3 && (p.z - 0.45).abs() < 2e-3, "got {p:?}");
+        let (lin_solo, _) = relight_openexr(&dec, &[], Some("rim"), &[], 0.0, ToneMapper::Agx, false);
+        assert!((lin_solo[0].z - 0.5).abs() < 2e-3 && (lin_solo[0].x - 0.1).abs() < 2e-3);
     }
 }

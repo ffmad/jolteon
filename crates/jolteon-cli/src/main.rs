@@ -11,7 +11,9 @@ use jolteon_cpu::basis::{
 };
 #[cfg(feature = "gpu")]
 use jolteon_cpu::basis::{prepare_basis_config, render_light_basis_with};
-use jolteon_cpu::encode::{encode_openexr, encode_png_rgba};
+use jolteon_cpu::encode::{
+    decode_openexr_light_groups, encode_openexr, encode_png_rgba, relight_openexr, RelightRule,
+};
 use jolteon_cpu::{render_contact_sheet, render_realtime_step, render_scene, render_scene_with_history, RenderOutput};
 use jolteon_dsl::{gbnf_grammar, spec_text, Session};
 use jolteon_ir::{
@@ -185,6 +187,7 @@ fn main() -> ExitCode {
         }
         "render" => cmd_render(&args[1..]),
         "eval" => cmd_eval(&args[1..]),
+        "relight" => cmd_relight(&args[1..]),
         "eval-worker" => eval_worker::run(&args[1..]),
         "batch-worker" => batch_worker::run(&args[1..]),
         "sequence" => sequence::run(&args[1..]),
@@ -204,6 +207,7 @@ Usage:
   jolteon render <file.glb|obj|stl|usda|blend|-> [options]
   jolteon sequence <job.json> --out <dir> [options]
   jolteon eval [script.jolt] [options]
+  jolteon relight <in.exr> -o <out.png> [--gain group=val] [--tint group=r,g,b] [--solo group] [--mute group] [--exposure ev] [--tone agx|aces|filmic|pbr_neutral|standard] [--list]
   jolteon eval-worker [--backend auto|cpu|gpu] [--no-strict]
     Keep the device open for independent PNG renders. After READY + NUL, send
     UTF-8 script and output paths, each terminated by NUL. Each reply is
@@ -419,6 +423,10 @@ fn cmd_render(args: &[String]) -> ExitCode {
             "--strict" => cfg.strict = true,
             "--no-strict" => cfg.strict = false,
             "--light-groups" => cfg.output_light_groups = true,
+            "--denoise-light-groups" => {
+                cfg.output_light_groups = true;
+                cfg.denoise_light_groups = true;
+            }
             _ => {}
         }
         i += 1;
@@ -847,6 +855,7 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     let mut script_path: Option<String> = None;
     let mut backend = BackendPref::default_for_build();
     let mut force_light_groups = false;
+    let mut force_denoise_lgs = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -863,6 +872,10 @@ fn cmd_eval(args: &[String]) -> ExitCode {
             "--out" | "-o" if i + 1 < args.len() => { i += 1; out_png = Some(args[i].clone()); }
             "--exr" if i + 1 < args.len() => { i += 1; out_exr = Some(args[i].clone()); }
             "--light-groups" => force_light_groups = true,
+            "--denoise-light-groups" => {
+                force_light_groups = true;
+                force_denoise_lgs = true;
+            }
             "--light-groups-dir" if i + 1 < args.len() => { i += 1; lg_dir = Some(args[i].clone()); force_light_groups = true; }
             "--sheet" if i + 1 < args.len() => { i += 1; sheet_kind = Some(args[i].clone()); }
             "--render-basis" if i + 1 < args.len() => { i += 1; render_basis_dir = Some(args[i].clone()); }
@@ -878,6 +891,9 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     let mut session = Session::new();
     if force_light_groups {
         session.config.output_light_groups = true;
+    }
+    if force_denoise_lgs {
+        session.config.denoise_light_groups = true;
     }
     let code = if let Some(ref sp) = script_path {
         session.base_dir = Path::new(sp).parent().map(|p| p.to_path_buf());
@@ -1059,5 +1075,132 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
     print!("{}", session.inspect(probe));
+    ExitCode::SUCCESS
+}
+
+fn cmd_relight(args: &[String]) -> ExitCode {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        println!(
+            "Usage: jolteon relight <in.exr> -o <out.png> [--gain group=val] [--tint group=r,g,b] [--solo group] [--mute group] [--exposure ev] [--tone agx|agx_punchy|pbr_neutral|aces|filmic|standard] [--transparent] [--list]"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let mut in_exr: Option<String> = None;
+    let mut out_png: Option<String> = None;
+    let mut rules: Vec<RelightRule> = Vec::new();
+    let mut solo: Option<String> = None;
+    let mut mute: Vec<String> = Vec::new();
+    let mut exposure_ev = 0.0f32;
+    let mut tone = ToneMapper::Agx;
+    let mut transparent = false;
+    let mut list_only = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--out" if i + 1 < args.len() => {
+                i += 1;
+                out_png = Some(args[i].clone());
+            }
+            "--gain" if i + 1 < args.len() => {
+                i += 1;
+                if let Some((g, v)) = args[i].split_once('=') {
+                    match v.parse::<f32>() {
+                        Ok(gain) => rules.push(RelightRule { group: g.to_string(), gain, tint: Vec3::ONE }),
+                        Err(_) => { eprintln!("ERR: invalid --gain '{}'", args[i]); return ExitCode::from(2); }
+                    }
+                } else {
+                    eprintln!("ERR: --gain expects group=float (got '{}')", args[i]);
+                    return ExitCode::from(2);
+                }
+            }
+            "--tint" if i + 1 < args.len() => {
+                i += 1;
+                if let Some((g, rgb)) = args[i].split_once('=') {
+                    let parts: Vec<f32> = rgb.split(',').filter_map(|s| s.trim().parse::<f32>().ok()).collect();
+                    if parts.len() == 3 {
+                        rules.push(RelightRule {
+                            group: g.to_string(),
+                            gain: 1.0,
+                            tint: Vec3::new(parts[0], parts[1], parts[2]),
+                        });
+                    } else {
+                        eprintln!("ERR: --tint expects group=r,g,b (got '{}')", args[i]);
+                        return ExitCode::from(2);
+                    }
+                } else {
+                    eprintln!("ERR: --tint expects group=r,g,b (got '{}')", args[i]);
+                    return ExitCode::from(2);
+                }
+            }
+            "--solo" if i + 1 < args.len() => {
+                i += 1;
+                solo = Some(args[i].clone());
+            }
+            "--mute" if i + 1 < args.len() => {
+                i += 1;
+                mute.push(args[i].clone());
+            }
+            "--exposure" | "--ev" if i + 1 < args.len() => {
+                i += 1;
+                exposure_ev = args[i].parse().unwrap_or(0.0);
+            }
+            "--tone" if i + 1 < args.len() => {
+                i += 1;
+                tone = match ToneMapper::from_str_opt(&args[i]) {
+                    Some(t) => t,
+                    None => { eprintln!("ERR: unknown tonemapper '{}'", args[i]); return ExitCode::from(2); }
+                };
+            }
+            "--transparent" => transparent = true,
+            "--list" => list_only = true,
+            other if !other.starts_with('-') && in_exr.is_none() => in_exr = Some(other.to_string()),
+            other => {
+                eprintln!("ERR: unknown relight option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(exr_path) = in_exr else {
+        eprintln!("ERR: missing input OpenEXR path");
+        return ExitCode::from(2);
+    };
+    let t0 = std::time::Instant::now();
+    let bytes = match std::fs::read(&exr_path) {
+        Ok(b) => b,
+        Err(e) => { eprintln!("ERR: read '{exr_path}': {e}"); return ExitCode::from(1); }
+    };
+    let exr = match decode_openexr_light_groups(&bytes) {
+        Ok(d) => d,
+        Err(e) => { eprintln!("ERR: decode '{exr_path}': {e}"); return ExitCode::from(1); }
+    };
+    if list_only || out_png.is_none() {
+        println!(
+            "EXR {}x{} light_groups({}): {}",
+            exr.width,
+            exr.height,
+            exr.group_names.len(),
+            if exr.group_names.is_empty() { "(none)".to_string() } else { exr.group_names.join(", ") }
+        );
+        if out_png.is_none() {
+            return ExitCode::SUCCESS;
+        }
+    }
+    let (_, rgba8) = relight_openexr(&exr, &rules, solo.as_deref(), &mute, exposure_ev, tone, transparent);
+    let png = encode_png_rgba(exr.width, exr.height, &rgba8);
+    let out_p = out_png.unwrap();
+    if let Err(e) = std::fs::write(&out_p, png) {
+        eprintln!("ERR: write '{out_p}': {e}");
+        return ExitCode::from(1);
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "RELIGHT OK [{ms:.1}ms] {}x{} groups=[{}] -> {out_p}",
+        exr.width,
+        exr.height,
+        exr.group_names.join(",")
+    );
     ExitCode::SUCCESS
 }

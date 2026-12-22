@@ -81,6 +81,7 @@ pub(crate) fn denoise_oidn(
     raw: &[Vec3],
     buf: &mut RenderBuffers,
     cam: &Camera,
+    denoise_lgs: bool,
 ) -> Result<&'static str, String> {
     let (w, h) = (buf.width as usize, buf.height as usize);
     suppress_spikes(raw, &buf.variance, &mut buf.beauty, w, h);
@@ -115,7 +116,7 @@ pub(crate) fn denoise_oidn(
         buf.albedo[i] = albedo[i] * (1. - t) + Vec3::splat(0.5 * t);
         buf.normal[i] = normal[i] * (1. - t) + Vec3::Z * t;
     }
-    let result = jolteon_cpu::oidn::denoise_buffers(buf);
+    let result = jolteon_cpu::oidn::denoise_buffers_with_lgs(buf, denoise_lgs);
     buf.albedo = albedo;
     buf.normal = normal;
     buf.depth = depth;
@@ -231,7 +232,7 @@ mod tests {
             f_stop: 1.6,
             ..Camera::default()
         };
-        let result = denoise_oidn(&before.beauty, &mut buf, &camera);
+        let result = denoise_oidn(&before.beauty, &mut buf, &camera, false);
         if jolteon_cpu::oidn::is_available() {
             assert!(result.is_ok());
         }

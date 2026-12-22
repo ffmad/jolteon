@@ -1550,6 +1550,9 @@ pub struct RenderConfig {
     /// When `true` (or when any `Light::group` is set), accumulate additive per-group linear RGB AOVs
     /// (`RenderBuffers::light_groups`, `sum(groups) == beauty`) and emit `LightGroup_<name>` layers in OpenEXR.
     pub output_light_groups: bool,
+    /// When `true` and OIDN denoising is active, also denoise each `RenderBuffers::light_groups[g]`
+    /// pass using the shared beauty `albedo` + `normal` auxiliary guide buffers for clean studio relighting.
+    pub denoise_light_groups: bool,
 }
 
 impl Default for RenderConfig {
@@ -1592,6 +1595,7 @@ impl Default for RenderConfig {
             filter_glossy: true,
             guide_cell: 0.0,
             output_light_groups: false,
+            denoise_light_groups: false,
         }
     }
 }
