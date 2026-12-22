@@ -21,6 +21,9 @@ pub const MASK_TRANS_NOSHADOW: u32 = 0x20;
 /// Camera-invisible negative-fill flag cards / shadow blockers (skipped by primary camera rays,
 /// visible to shadow rays and indirect bounces).
 pub const MASK_FLAG_SHADOW: u32 = 0x40;
+/// Opaque shadow-casting hair strands (`LOBE_HAIR`), isolated on bit 7 so internal Random-Walk SSS
+/// and bevel/wear rays skip dense hair BLASes in hardware while `hair_exit_origin` skips body geometry.
+pub const MASK_HAIR: u32 = 0x80;
 
 /// Compact 32-byte local-space vertex (`pos_u.xyz` is consumed directly by Metal/Vulkan BLAS builders
 /// with `vertexStride = 32`, `offset = 0`).
@@ -330,6 +333,11 @@ pub fn plan_instanced_scene_opts(
         .iter()
         .map(|m| m.detail.is_collimated())
         .collect();
+    let mat_is_hair: Vec<bool> = scene
+        .materials
+        .iter()
+        .map(|m| (m.pbr.flags & LOBE_HAIR) != 0)
+        .collect();
 
     // 1. Collect visible objects and count per-mesh references to separate shared vs single-use meshes.
     let mut visible_objs: Vec<usize> = Vec::with_capacity(scene.objects.len());
@@ -348,9 +356,9 @@ pub fn plan_instanced_scene_opts(
         mesh_ref_count[obj.mesh_idx] += 1;
     }
 
-    // Compute per-mesh intrinsic alpha/transmissive/collimated flags once.
-    let mut mesh_flags_cache: Vec<Option<(bool, bool, bool)>> = vec![None; scene.meshes.len()];
-    let mut get_mesh_flags = |mesh_idx: usize| -> (bool, bool, bool) {
+    // Compute per-mesh intrinsic alpha/transmissive/collimated/pure-hair flags once.
+    let mut mesh_flags_cache: Vec<Option<(bool, bool, bool, bool)>> = vec![None; scene.meshes.len()];
+    let mut get_mesh_flags = |mesh_idx: usize| -> (bool, bool, bool, bool) {
         if let Some(f) = mesh_flags_cache[mesh_idx] {
             return f;
         }
@@ -358,10 +366,12 @@ pub fn plan_instanced_scene_opts(
         let mut m_alpha = false;
         let mut m_trans = false;
         let mut m_coll = false;
+        let mut m_all_hair = true;
         if mesh.tri_materials.is_empty() {
             m_alpha = *mat_is_alpha.first().unwrap_or(&false);
             m_trans = *mat_is_trans.first().unwrap_or(&false);
             m_coll = *mat_is_collimated.first().unwrap_or(&false);
+            m_all_hair = *mat_is_hair.first().unwrap_or(&false);
         } else {
             for &mi in &mesh.tri_materials {
                 let idx = mi.min(mat_cap) as usize;
@@ -374,13 +384,16 @@ pub fn plan_instanced_scene_opts(
                 if *mat_is_collimated.get(idx).unwrap_or(&false) {
                     m_coll = true;
                 }
-                if m_alpha && m_trans && m_coll {
+                if !*mat_is_hair.get(idx).unwrap_or(&false) {
+                    m_all_hair = false;
+                }
+                if m_alpha && m_trans && m_coll && !m_all_hair {
                     break;
                 }
             }
         }
-        mesh_flags_cache[mesh_idx] = Some((m_alpha, m_trans, m_coll));
-        (m_alpha, m_trans, m_coll)
+        mesh_flags_cache[mesh_idx] = Some((m_alpha, m_trans, m_coll, m_all_hair));
+        (m_alpha, m_trans, m_coll, m_all_hair)
     };
 
     // 2. Bucket single-use objects by `(mask, has_normals, has_tangents)` to coalesce `>= 4` into static BLASes.
@@ -391,20 +404,23 @@ pub fn plan_instanced_scene_opts(
     for &oi in &visible_objs {
         let obj = &scene.objects[oi];
         let mesh = &scene.meshes[obj.mesh_idx];
-        let (m_alpha, m_trans, m_coll) = get_mesh_flags(obj.mesh_idx);
-        let (inst_alpha, inst_trans, inst_coll) = if let Some(ov) = obj.material_override {
+        let (m_alpha, m_trans, m_coll, m_hair) = get_mesh_flags(obj.mesh_idx);
+        let (inst_alpha, inst_trans, inst_coll, inst_hair) = if let Some(ov) = obj.material_override {
             let idx = ov.min(mat_cap) as usize;
             (
                 *mat_is_alpha.get(idx).unwrap_or(&false),
                 *mat_is_trans.get(idx).unwrap_or(&false),
                 *mat_is_collimated.get(idx).unwrap_or(&false),
+                *mat_is_hair.get(idx).unwrap_or(&false),
             )
         } else {
-            (m_alpha, m_trans, m_coll)
+            (m_alpha, m_trans, m_coll, m_hair)
         };
         let eff_shadow = obj.casts_shadow && !inst_coll;
         let mask = if !obj.visible_camera {
             MASK_FLAG_SHADOW
+        } else if inst_hair && !inst_alpha && !inst_trans && eff_shadow {
+            MASK_HAIR
         } else {
             match (inst_alpha, inst_trans, eff_shadow) {
                 (true, _, true) => MASK_ALPHA_SHADOW,
@@ -459,7 +475,7 @@ pub fn plan_instanced_scene_opts(
         } else {
             let bi = meshes.len();
             mesh_to_blas[obj.mesh_idx] = Some(bi);
-            let (m_alpha, _, _) = get_mesh_flags(obj.mesh_idx);
+            let (m_alpha, _, _, _) = get_mesh_flags(obj.mesh_idx);
             let vo = total_verts;
             let to = total_tris;
             meshes.push(BlasMeshDesc {

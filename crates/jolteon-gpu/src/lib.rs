@@ -458,7 +458,19 @@ mod imp {
             include_hulls: bool,
             lod_level: u8,
         ) -> Result<Self, String> {
-            Self::upload_scene_opts(ctx, scene, env, include_hulls, lod_level, true)
+            Self::upload_scene_opts(ctx, scene, env, include_hulls, lod_level, true, false)
+        }
+
+        /// Upload static scene geometry with explicit high-quality BVH preference (`prefer_fast_trace`),
+        /// ideal for high-SPP path tracing or dense diagonal geometry such as hair strands.
+        pub fn upload_scene_fast_trace(
+            ctx: &GpuContext,
+            scene: &Scene,
+            env: &BakedEnv,
+            include_hulls: bool,
+            lod_level: u8,
+        ) -> Result<Self, String> {
+            Self::upload_scene_opts(ctx, scene, env, include_hulls, lod_level, true, true)
         }
 
         /// Upload geometry with per-object local BLASes (`coalesce_static = false`) so rigid node
@@ -470,7 +482,7 @@ mod imp {
             include_hulls: bool,
             lod_level: u8,
         ) -> Result<Self, String> {
-            Self::upload_scene_opts(ctx, scene, env, include_hulls, lod_level, false)
+            Self::upload_scene_opts(ctx, scene, env, include_hulls, lod_level, false, true)
         }
 
         fn upload_scene_opts(
@@ -480,6 +492,7 @@ mod imp {
             include_hulls: bool,
             lod_level: u8,
             coalesce_static: bool,
+            prefer_fast_trace: bool,
         ) -> Result<Self, String> {
             let plan = plan_instanced_scene_opts(scene, include_hulls, lod_level, coalesce_static);
             if plan.total_tris == 0 || plan.total_verts == 0 || plan.tlas_instances.is_empty() {
@@ -513,7 +526,7 @@ mod imp {
                     &tri_indices,
                     &plan.meshes,
                     &plan.tlas_instances,
-                    !coalesce_static,
+                    prefer_fast_trace,
                     || {
                         let instances = ctx.device.new_buffer_from_slice(&plan.gpu_instances)?;
                         let tex_plan = plan_texture_heap(scene);
@@ -1136,13 +1149,24 @@ mod imp {
         let baked_env = BakedEnv::build(&scene.env);
         let t_env = t0.elapsed().as_secs_f64() * 1000.0;
         let t_up0 = Instant::now();
-        let gpu_scene = GpuUploadedScene::upload_scene(
-            ctx,
-            scene,
-            &baked_env,
-            cfg.include_collision_hulls,
-            cfg.lod_level,
-        )?;
+        let prefer_fast_trace = cfg.engine != RenderEngineKind::Fast && cfg.spp >= 16;
+        let gpu_scene = if prefer_fast_trace {
+            GpuUploadedScene::upload_scene_fast_trace(
+                ctx,
+                scene,
+                &baked_env,
+                cfg.include_collision_hulls,
+                cfg.lod_level,
+            )?
+        } else {
+            GpuUploadedScene::upload_scene(
+                ctx,
+                scene,
+                &baked_env,
+                cfg.include_collision_hulls,
+                cfg.lod_level,
+            )?
+        };
         let t_upload = t_up0.elapsed().as_secs_f64() * 1000.0;
         render_uploaded_scene_gpu_inner(ctx, &gpu_scene, scene, cfg, t0, t_env, t_upload, None)
     }
@@ -2252,6 +2276,16 @@ mod imp {
     pub struct GpuUploadedScene;
     impl GpuUploadedScene {
         pub fn upload_scene(
+            _ctx: &GpuContext,
+            _scene: &Scene,
+            _env: &BakedEnv,
+            _include_hulls: bool,
+            _lod_level: u8,
+        ) -> Result<Self, String> {
+            Err("No GPU backend for this operating system".into())
+        }
+
+        pub fn upload_scene_fast_trace(
             _ctx: &GpuContext,
             _scene: &Scene,
             _env: &BakedEnv,

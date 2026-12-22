@@ -12,7 +12,8 @@ use jolteon_cpu::basis::{
 #[cfg(feature = "gpu")]
 use jolteon_cpu::basis::{prepare_basis_config, render_light_basis_with};
 use jolteon_cpu::encode::{
-    decode_openexr_light_groups, encode_openexr, encode_png_rgba, relight_openexr, RelightRule,
+    decode_openexr_light_groups, encode_openexr, encode_openexr_relight, encode_png_rgba,
+    relight_openexr, RelightRule,
 };
 use jolteon_cpu::{render_contact_sheet, render_realtime_step, render_scene, render_scene_with_history, RenderOutput};
 use jolteon_dsl::{gbnf_grammar, spec_text, Session};
@@ -257,6 +258,7 @@ Render options:
   --strict | --no-strict   Enforce 9-invariant mathematical render oracle (default: strict)
   --out path.png           Write PNG render
   --exr path.exr           Write linear multi-AOV + Cryptomatte OpenEXR 2.0
+  --relight-exr path.exr   Write compact RGBA + LightGroup f16 OpenEXR (fast zero-retrace relight)
   --sheet turn6|4view      Write 1-call contact sheet PNG to --out
   --render-basis DIR       Write isolated linear unit-light basis passes (EXR + 16-bit linear PNG + preview + mask + light_basis.json)
   --dump-aov DIR           Dump raw GPU pre-denoise/post-denoise AOV tensors for autoresearch
@@ -274,6 +276,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
     let mut cfg = RenderConfig::default();
     let mut out_png: Option<String> = None;
     let mut out_exr: Option<String> = None;
+    let mut out_relight_exr: Option<String> = None;
     let mut sheet_kind: Option<String> = None;
     let mut render_basis_dir: Option<String> = None;
     let mut stdin_fmt = "glb".to_string();
@@ -409,6 +412,11 @@ fn cmd_render(args: &[String]) -> ExitCode {
             "--format" if i + 1 < args.len() => { i += 1; stdin_fmt = args[i].clone(); }
             "--out" | "-o" if i + 1 < args.len() => { i += 1; out_png = Some(args[i].clone()); }
             "--exr" if i + 1 < args.len() => { i += 1; out_exr = Some(args[i].clone()); }
+            "--relight-exr" if i + 1 < args.len() => {
+                i += 1;
+                out_relight_exr = Some(args[i].clone());
+                cfg.output_light_groups = true;
+            }
             "--sheet" if i + 1 < args.len() => { i += 1; sheet_kind = Some(args[i].clone()); }
             "--render-basis" if i + 1 < args.len() => { i += 1; render_basis_dir = Some(args[i].clone()); }
             "--dump-aov" if i + 1 < args.len() => { i += 1; std::env::set_var("JOLTEON_DUMP_AOV", &args[i]); }
@@ -603,6 +611,13 @@ fn cmd_render(args: &[String]) -> ExitCode {
             let png_ms = t_png.elapsed().as_secs_f64() * 1000.0;
             if let Some(ref p) = out_exr {
                 let exr = encode_openexr(&out.buffers, &session.scene);
+                if let Err(e) = std::fs::write(p, exr) {
+                    eprintln!("ERR: write '{p}': {e}");
+                    return ExitCode::from(1);
+                }
+            }
+            if let Some(ref p) = out_relight_exr {
+                let exr = encode_openexr_relight(&out.buffers, &session.scene);
                 if let Err(e) = std::fs::write(p, exr) {
                     eprintln!("ERR: write '{p}': {e}");
                     return ExitCode::from(1);
@@ -837,6 +852,13 @@ fn cmd_render(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     }
+    if let Some(ref p) = out_relight_exr {
+        let exr = encode_openexr_relight(&out.buffers, &session.scene);
+        if let Err(e) = std::fs::write(p, exr) {
+            eprintln!("ERR: write '{p}': {e}");
+            return ExitCode::from(1);
+        }
+    }
 
     if cfg.strict && !out.audit.strict_pass {
         ExitCode::from(1)
@@ -849,6 +871,7 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     let mut strict = true;
     let mut out_png: Option<String> = None;
     let mut out_exr: Option<String> = None;
+    let mut out_relight_exr: Option<String> = None;
     let mut lg_dir: Option<String> = None;
     let mut sheet_kind: Option<String> = None;
     let mut render_basis_dir: Option<String> = None;
@@ -871,6 +894,11 @@ fn cmd_eval(args: &[String]) -> ExitCode {
             "--no-strict" => strict = false,
             "--out" | "-o" if i + 1 < args.len() => { i += 1; out_png = Some(args[i].clone()); }
             "--exr" if i + 1 < args.len() => { i += 1; out_exr = Some(args[i].clone()); }
+            "--relight-exr" if i + 1 < args.len() => {
+                i += 1;
+                out_relight_exr = Some(args[i].clone());
+                force_light_groups = true;
+            }
             "--light-groups" => force_light_groups = true,
             "--denoise-light-groups" => {
                 force_light_groups = true;
@@ -911,7 +939,7 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     };
 
     // Constant-memory (<32 MB) streaming PNG path for >2MP CPU eval scripts (e.g. 4K)
-    if backend == BackendPref::Cpu && out_png.is_some() && out_exr.is_none() && lg_dir.is_none() && sheet_kind.is_none() && render_basis_dir.is_none() {
+    if backend == BackendPref::Cpu && out_png.is_some() && out_exr.is_none() && out_relight_exr.is_none() && lg_dir.is_none() && sheet_kind.is_none() && render_basis_dir.is_none() {
         let p = out_png.as_ref().unwrap();
         let res = match session.eval_to_png_auto(&code, strict, Path::new(p)) {
             Ok(r) => r,
@@ -961,7 +989,7 @@ fn cmd_eval(args: &[String]) -> ExitCode {
             eprintln!("ERR [render-basis]: {err}");
             return ExitCode::from(1);
         }
-        return finish_eval(&mut session, res, false, out_png.as_deref(), out_exr.as_deref(), lg_dir.as_deref(), sheet_kind.as_deref());
+        return finish_eval(&mut session, res, false, out_png.as_deref(), out_exr.as_deref(), out_relight_exr.as_deref(), lg_dir.as_deref(), sheet_kind.as_deref());
     }
 
     // Overlap GPU device + shader library startup with scene loading on all GPU platforms,
@@ -984,7 +1012,7 @@ fn cmd_eval(args: &[String]) -> ExitCode {
                 output.recv().map_err(|e| format!("ERR [gpu]: {e}"))?.map_err(|e| format!("ERR [gpu]: {e}"))
             });
             drop(job);
-            finish_eval(&mut session, res, strict, out_png.as_deref(), out_exr.as_deref(), lg_dir.as_deref(), sheet_kind.as_deref())
+            finish_eval(&mut session, res, strict, out_png.as_deref(), out_exr.as_deref(), out_relight_exr.as_deref(), lg_dir.as_deref(), sheet_kind.as_deref())
         });
     }
 
@@ -995,11 +1023,11 @@ fn cmd_eval(args: &[String]) -> ExitCode {
             dispatch_render_scene(scene, cfg, backend).map_err(|e| format!("ERR [gpu]: {e}"))
         }
     });
-    finish_eval(&mut session, res, strict, out_png.as_deref(), out_exr.as_deref(), lg_dir.as_deref(), sheet_kind.as_deref())
+    finish_eval(&mut session, res, strict, out_png.as_deref(), out_exr.as_deref(), out_relight_exr.as_deref(), lg_dir.as_deref(), sheet_kind.as_deref())
 }
 
 fn finish_eval(session: &mut Session, res: jolteon_dsl::EvalResult, strict: bool,
-               out_png: Option<&str>, out_exr: Option<&str>, lg_dir: Option<&str>, sheet_kind: Option<&str>) -> ExitCode {
+               out_png: Option<&str>, out_exr: Option<&str>, out_relight_exr: Option<&str>, lg_dir: Option<&str>, sheet_kind: Option<&str>) -> ExitCode {
     for warn in &session.warnings {
         eprintln!("WARN [eval]: {warn}");
     }
@@ -1028,6 +1056,12 @@ fn finish_eval(session: &mut Session, res: jolteon_dsl::EvalResult, strict: bool
     }
     if let Some(p) = out_exr {
         if let Err(e) = std::fs::write(p, session.export_exr()) {
+            eprintln!("ERR: write '{p}': {e}");
+            return ExitCode::from(1);
+        }
+    }
+    if let Some(p) = out_relight_exr {
+        if let Err(e) = std::fs::write(p, session.export_relight_exr()) {
             eprintln!("ERR: write '{p}': {e}");
             return ExitCode::from(1);
         }

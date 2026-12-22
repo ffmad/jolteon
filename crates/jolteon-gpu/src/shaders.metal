@@ -68,9 +68,11 @@ constant uint MASK_ALPHA_NOSHADOW = 0x08u;
 constant uint MASK_TRANS_SHADOW = 0x10u;
 constant uint MASK_TRANS_NOSHADOW = 0x20u;
 constant uint MASK_FLAG_SHADOW = 0x40u;
-constant uint MASK_ALL_VISIBLE = 0x3Fu;
-constant uint MASK_ALL_BOUNCE = 0x7Fu;
-constant uint MASK_ALL_SHADOW = 0x55u;
+constant uint MASK_HAIR = 0x80u;
+constant uint MASK_NO_HAIR_VISIBLE = 0x3Fu;
+constant uint MASK_ALL_VISIBLE = 0xBFu;
+constant uint MASK_ALL_BOUNCE = 0xFFu;
+constant uint MASK_ALL_SHADOW = 0xD5u;
 
 struct GpuVertex {
     float4 pos_u;
@@ -599,7 +601,7 @@ inline bool hw_closest(
         best.prim_id = INVALID_PRIM;
         return false;
     }
-    if (!shadow_ray && !hit_front) {
+    if (!shadow_ray && !hit_front && (instances[best.inst_id].meta.w & MASK_HAIR) == 0u) {
         // Break GPU BVH leaf-order ties deterministically at solid-mesh silhouette edges:
         // if a front-facing triangle lies at the same distance (within f32 precision),
         // prefer it over the adjacent back-facing triangle. Open thin sheets with no
@@ -657,7 +659,7 @@ inline bool hw_occluded(
         return inter.intersect(r, accel, ray_mask).type != intersection_type::none;
     }
     // Two-stage mask-aware reject: solid blockers terminate on first hit without looping over opaque geometry.
-    uint solid_mask = ray_mask & (MASK_OPAQUE_SHADOW | MASK_TRANS_SHADOW | MASK_FLAG_SHADOW);
+    uint solid_mask = ray_mask & (MASK_OPAQUE_SHADOW | MASK_TRANS_SHADOW | MASK_FLAG_SHADOW | MASK_HAIR);
     if (solid_mask != 0u) {
         inter.accept_any_intersection(true);
         if (inter.intersect(r, accel, solid_mask).type != intersection_type::none) {
@@ -1785,7 +1787,7 @@ inline void apply_surface_detail_and_decals(
                         float eps_w = max(0.04f * r_wear, 2e-6f);
                         bool hit_wall = false;
                         HitInfo hw;
-                        if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sp.pos + gn * eps_w, dir_t, eps_w * 0.5f, r_wear, hw, false, MASK_ALL_VISIBLE)) {
+                        if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sp.pos + gn * eps_w, dir_t, eps_w * 0.5f, r_wear, hw, false, MASK_NO_HAIR_VISIBLE)) {
                             float3 nh;
                             uint hoid = resolve_hit_oid_and_normal(hw, verts, tri_indices, tri_mats, instances, nh);
                             if (hoid == sp.obj_id) {
@@ -1802,7 +1804,7 @@ inline void apply_surface_detail_and_decals(
                         if (!hit_wall) {
                             float3 o_down = sp.pos + dir_t * r_wear + gn * (0.80f * r_wear);
                             HitInfo hd;
-                            if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o_down, -gn, eps_w * 0.5f, 1.75f * r_wear, hd, false, MASK_ALL_VISIBLE)) {
+                            if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o_down, -gn, eps_w * 0.5f, 1.75f * r_wear, hd, false, MASK_NO_HAIR_VISIBLE)) {
                                 float3 nh;
                                 uint hoid = resolve_hit_oid_and_normal(hd, verts, tri_indices, tri_mats, instances, nh);
                                 if (hoid == sp.obj_id) {
@@ -1826,7 +1828,7 @@ inline void apply_surface_detail_and_decals(
                             } else {
                                 float3 o_back = sp.pos + dir_t * r_wear - gn * (0.50f * r_wear);
                                 HitInfo hb;
-                                if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o_back, -dir_t, eps_w * 0.5f, 1.15f * r_wear, hb, false, MASK_ALL_VISIBLE)) {
+                                if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o_back, -dir_t, eps_w * 0.5f, 1.15f * r_wear, hb, false, MASK_NO_HAIR_VISIBLE)) {
                                     float3 nh;
                                     uint hoid = resolve_hit_oid_and_normal(hb, verts, tri_indices, tri_mats, instances, nh);
                                     if (hoid == sp.obj_id) {
@@ -1844,7 +1846,7 @@ inline void apply_surface_detail_and_decals(
                         float eps_b = max(0.05f * bevel_r, 2e-6f);
                         bool handled_conc = false;
                         HitInfo hc;
-                        if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sp.pos + gn * eps_b, dir_t, eps_b * 0.5f, bevel_r, hc, false, MASK_ALL_VISIBLE)) {
+                        if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sp.pos + gn * eps_b, dir_t, eps_b * 0.5f, bevel_r, hc, false, MASK_NO_HAIR_VISIBLE)) {
                             float3 nh;
                             uint hoid = resolve_hit_oid_and_normal(hc, verts, tri_indices, tri_mats, instances, nh);
                             if (hoid == sp.obj_id) {
@@ -1860,7 +1862,7 @@ inline void apply_surface_detail_and_decals(
                             bool cliff = true;
                             float3 o_bd = sp.pos + dir_t * bevel_r + gn * (0.65f * bevel_r);
                             HitInfo hbd;
-                            if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o_bd, -gn, eps_b * 0.5f, 1.35f * bevel_r, hbd, false, MASK_ALL_VISIBLE)) {
+                            if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o_bd, -gn, eps_b * 0.5f, 1.35f * bevel_r, hbd, false, MASK_NO_HAIR_VISIBLE)) {
                                 float3 nh;
                                 uint hoid = resolve_hit_oid_and_normal(hbd, verts, tri_indices, tri_mats, instances, nh);
                                 if (hoid == sp.obj_id) {
@@ -1874,7 +1876,7 @@ inline void apply_surface_detail_and_decals(
                             if (cliff) {
                                 float3 o_bb = sp.pos + dir_t * bevel_r - gn * (0.45f * bevel_r);
                                 HitInfo hbb;
-                                if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o_bb, -dir_t, eps_b * 0.5f, 1.15f * bevel_r, hbb, false, MASK_ALL_VISIBLE)) {
+                                if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o_bb, -dir_t, eps_b * 0.5f, 1.15f * bevel_r, hbb, false, MASK_NO_HAIR_VISIBLE)) {
                                     float3 nh;
                                     uint hoid = resolve_hit_oid_and_normal(hbb, verts, tri_indices, tri_mats, instances, nh);
                                     if (hoid == sp.obj_id) {
@@ -1909,7 +1911,7 @@ inline void apply_surface_detail_and_decals(
                     float3 tang = t_p * cos(ang) + b_p * sin(ang);
                     float3 dj = normalize(tang * 0.90f + gn * 0.435f);
                     HitInfo jh;
-                    if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o_j, dj, 1e-5f, joint_r, jh, false, MASK_ALL_VISIBLE)) {
+                    if (hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o_j, dj, 1e-5f, joint_r, jh, false, MASK_NO_HAIR_VISIBLE)) {
                         float3 hn;
                         uint hoid = resolve_hit_oid_and_normal(jh, verts, tri_indices, tri_mats, instances, hn);
                         if (hoid != sp.obj_id) {
@@ -2620,74 +2622,55 @@ inline float hair_wrap_pi(float a) {
     return a - PI;
 }
 
+// Branchless Abramowitz & Stegun 9.8.1 / 9.8.2 polynomials (< 2e-7 relative error, zero warp divergence).
+inline float hair_bessel_i0_small(float ax) {
+    float t = ax * (1.0f / 3.75f);
+    t *= t;
+    return 1.0f + t * (3.5156229f + t * (3.0899424f + t * (1.2067492f
+        + t * (0.2659732f + t * (0.0360768f + t * 0.0045813f)))));
+}
+
+inline float hair_bessel_i0_asym_poly(float ax) {
+    float y = 3.75f / ax;
+    return 0.39894228f + y * (0.01328592f + y * (0.00225319f
+        + y * (-0.00157565f + y * (0.00916281f + y * (-0.02057706f
+        + y * (0.02635537f + y * (-0.01647633f + y * 0.00392377f)))))));
+}
+
 inline float hair_bessel_i0(float x) {
-    float val = 1.0f;
-    float term = 1.0f;
-    float x2_4 = 0.25f * x * x;
-    for (int k = 1; k <= 10; ++k) {
-        float kf = float(k);
-        term *= x2_4 / (kf * kf);
-        val += term;
-        if (term < val * 1e-7f) break;
-    }
-    return val;
+    float ax = abs(x);
+    if (ax <= 3.75f) return hair_bessel_i0_small(ax);
+    return (exp(ax) * rsqrt(ax)) * hair_bessel_i0_asym_poly(ax);
 }
 
 inline float hair_log_i0(float x) {
     float ax = abs(x);
-    if (ax > 12.0f) {
-        return ax + 0.5f * (-log(TAU) + log(1.0f / ax) + 1.0f / (8.0f * ax));
-    }
-    return log(max(hair_bessel_i0(ax), 1e-30f));
+    if (ax <= 3.75f) return log(max(hair_bessel_i0_small(ax), 1e-30f));
+    return ax - 0.5f * log(ax) + log(max(hair_bessel_i0_asym_poly(ax), 1e-30f));
 }
 
-inline float hair_mp(float cos_ti, float cos_to, float sin_ti, float sin_to, float v) {
-    v = max(v, 1e-4f);
-    float a = cos_ti * cos_to / v;
-    float b = sin_ti * sin_to / v;
-    if (v <= 0.1f) {
-        float e = hair_log_i0(a) - b - (1.0f / v) + 0.69314718f + log(1.0f / (2.0f * v));
-        return (e < -80.0f) ? 0.0f : exp(e);
-    }
-    float denom = sinh(1.0f / v) * 2.0f * v;
-    return (exp(-b) * hair_bessel_i0(a)) / max(denom, 1e-30f);
+inline float hair_logistic_cdf(float x, float inv_s) {
+    return 1.0f / (1.0f + exp(-x * inv_s));
 }
 
-inline float hair_logistic_cdf(float x, float s) {
-    return 1.0f / (1.0f + exp(-x / s));
-}
-
-inline float hair_trimmed_logistic(float x, float s) {
-    float ax = abs(x);
-    float e = exp(-ax / s);
-    float k = max(hair_logistic_cdf(PI, s) - hair_logistic_cdf(-PI, s), 1e-6f);
-    return (e / (s * (1.0f + e) * (1.0f + e))) / k;
-}
-
-inline float hair_sample_trimmed_logistic(float u, float s) {
-    float cmin = hair_logistic_cdf(-PI, s);
-    float cmax = hair_logistic_cdf(PI, s);
-    float c = clamp(cmin + clamp(u, 1e-6f, 1.0f - 1e-6f) * (cmax - cmin), 1e-6f, 1.0f - 1e-6f);
+inline float hair_sample_trimmed_logistic(float u, float s, float cmin, float cspan) {
+    float c = clamp(cmin + clamp(u, 1e-6f, 1.0f - 1e-6f) * cspan, 1e-6f, 1.0f - 1e-6f);
     return clamp(-s * log(1.0f / c - 1.0f), -PI, PI);
-}
-
-inline float hair_phi_p(int p, float gamma_o, float gamma_t) {
-    return 2.0f * float(p) * gamma_t - 2.0f * gamma_o + float(p) * PI;
-}
-
-inline float hair_np(float phi, int p, float s, float gamma_o, float gamma_t) {
-    if (p >= 3) return 1.0f / TAU;
-    return hair_trimmed_logistic(hair_wrap_pi(phi - hair_phi_p(p, gamma_o, gamma_t)), s);
 }
 
 struct HairFrameGpu {
     float3 u_t;
     float3 u_x;
     float3 u_y;
-    float gamma_o;
-    float gamma_t;
     float v[4];
+    float inv_v[4];
+    float mp_const[4];
     float s;
+    float inv_s;
+    float inv_sk;
+    float cmin;
+    float cspan;
+    float phi_p[3];
     float3 ap[4];
     float ap_pdf[4];
     float sin_to_p[4];
@@ -2725,15 +2708,30 @@ inline HairFrameGpu build_hair_frame_gpu(Surface sp, float3 wo) {
     float v0s = 0.726f * bm + 0.812f * bm2 + 3.7f * bm20;
     float v0 = max(v0s * v0s, 1e-4f);
     hf.v[0] = v0;
-    hf.v[1] = 0.25f * v0;
-    hf.v[2] = 4.0f * v0;
-    hf.v[3] = 4.0f * v0;
+    hf.v[1] = max(0.25f * v0, 1e-4f);
+    hf.v[2] = max(4.0f * v0, 1e-4f);
+    hf.v[3] = hf.v[2];
+    for (int p = 0; p < 4; ++p) {
+        float vp = hf.v[p];
+        float iv = 1.0f / vp;
+        hf.inv_v[p] = iv;
+        if (vp <= 0.1f) {
+            hf.mp_const[p] = -iv + 0.69314718f + log(0.5f * iv);
+        } else {
+            hf.mp_const[p] = 1.0f / max(sinh(iv) * 2.0f * vp, 1e-30f);
+        }
+    }
 
     float bn2 = bn * bn;
     float bn4 = bn2 * bn2;
     float bn8 = bn4 * bn4;
     float bn22 = bn8 * bn8 * bn4 * bn2;
     hf.s = max(0.62665707f * (0.265f * bn + 1.194f * bn2 + 5.372f * bn22), 1e-4f);
+    hf.inv_s = 1.0f / hf.s;
+    hf.cmin = hair_logistic_cdf(-PI, hf.inv_s);
+    float cmax = hair_logistic_cdf(PI, hf.inv_s);
+    hf.cspan = max(cmax - hf.cmin, 1e-6f);
+    hf.inv_sk = hf.inv_s / hf.cspan;
 
     float sin_tt = clamp(sin_to / eta, -0.9999f, 0.9999f);
     float cos_tt = sqrt(max(1.0f - sin_tt * sin_tt, 1e-4f));
@@ -2741,6 +2739,10 @@ inline HairFrameGpu build_hair_frame_gpu(Surface sp, float3 wo) {
     float sin_gt = clamp(h / eta_p, -0.9999f, 0.9999f);
     float cos_gt = sqrt(max(1.0f - sin_gt * sin_gt, 1e-6f));
     float gamma_t = asin(sin_gt);
+
+    hf.phi_p[0] = -2.0f * gamma_o;
+    hf.phi_p[1] = 2.0f * gamma_t - 2.0f * gamma_o + PI;
+    hf.phi_p[2] = 4.0f * gamma_t - 2.0f * gamma_o + TAU;
 
     float var = clamp(sp.coat_w, 0.0f, 1.0f);
     float mel_jitter = (var > 1e-4f) ? max(1.0f + (sp.uv.y - 0.5f) * 1.10f * var, 0.15f) : 1.0f;
@@ -2760,7 +2762,8 @@ inline HairFrameGpu build_hair_frame_gpu(Surface sp, float3 wo) {
         hf.ap_pdf[p] = max(luma(hf.ap[p]), 1e-6f);
         wsum += hf.ap_pdf[p];
     }
-    for (int p = 0; p < 4; ++p) hf.ap_pdf[p] /= wsum;
+    float inv_wsum = 1.0f / wsum;
+    for (int p = 0; p < 4; ++p) hf.ap_pdf[p] *= inv_wsum;
 
     float angs[3] = { -2.0f * alpha, alpha, 4.0f * alpha };
     for (int p = 0; p < 3; ++p) {
@@ -2775,13 +2778,29 @@ inline HairFrameGpu build_hair_frame_gpu(Surface sp, float3 wo) {
     hf.u_t = u_t;
     hf.u_x = u_x;
     hf.u_y = u_y;
-    hf.gamma_o = gamma_o;
-    hf.gamma_t = gamma_t;
     return hf;
 }
 
-inline void eval_hair_bsdf_gpu(Surface sp, float3 wo, float3 wi, thread float3& out_s, thread float& out_pdf) {
-    HairFrameGpu hf = build_hair_frame_gpu(sp, wo);
+inline float hair_mp_cached(float cos_ti, float sin_ti, thread const HairFrameGpu& hf, int p) {
+    float iv = hf.inv_v[p];
+    float a = cos_ti * hf.cos_to_p[p] * iv;
+    float b = sin_ti * hf.sin_to_p[p] * iv;
+    if (hf.v[p] <= 0.1f) {
+        float e = hair_log_i0(a) - b + hf.mp_const[p];
+        return (e < -80.0f) ? 0.0f : exp(e);
+    }
+    return exp(-b) * hair_bessel_i0(a) * hf.mp_const[p];
+}
+
+inline float hair_np_cached(float phi, thread const HairFrameGpu& hf, int p) {
+    if (p >= 3) return 1.0f / TAU;
+    float ax = abs(hair_wrap_pi(phi - hf.phi_p[p]));
+    float e = exp(-ax * hf.inv_s);
+    float op = 1.0f + e;
+    return (e * hf.inv_sk) / (op * op);
+}
+
+inline void eval_hair_bsdf_frame_gpu(thread const HairFrameGpu& hf, float3 wi, thread float3& out_s, thread float& out_pdf) {
     float sin_ti = clamp(dot(wi, hf.u_t), -0.9999f, 0.9999f);
     float cos_ti = sqrt(max(1.0f - sin_ti * sin_ti, 1e-6f));
     float3 wi_p = wi - hf.u_t * sin_ti;
@@ -2790,8 +2809,7 @@ inline void eval_hair_bsdf_gpu(Surface sp, float3 wo, float3 wi, thread float3& 
     float3 s_sum = float3(0.0f);
     float p_sum = 0.0f;
     for (int p = 0; p < 4; ++p) {
-        float mn = hair_mp(cos_ti, hf.cos_to_p[p], sin_ti, hf.sin_to_p[p], hf.v[p])
-            * hair_np(phi, p, hf.s, hf.gamma_o, hf.gamma_t);
+        float mn = hair_mp_cached(cos_ti, sin_ti, hf, p) * hair_np_cached(phi, hf, p);
         s_sum += hf.ap[p] * mn;
         p_sum += hf.ap_pdf[p] * mn;
     }
@@ -2799,11 +2817,10 @@ inline void eval_hair_bsdf_gpu(Surface sp, float3 wo, float3 wi, thread float3& 
     out_pdf = isfinite(p_sum) ? max(p_sum, 0.0f) : 0.0f;
 }
 
-inline bool sample_hair_bsdf_gpu(
-    Surface sp, float3 wo, float u_lobe, float2 u_m, float u_phi,
+inline bool sample_hair_bsdf_frame_gpu(
+    thread const HairFrameGpu& hf, float u_lobe, float2 u_m, float u_phi,
     thread float3& out_wi, thread float3& out_w, thread float& out_pdf
 ) {
-    HairFrameGpu hf = build_hair_frame_gpu(sp, wo);
     int p_sel = 3;
     float acc = 0.0f;
     for (int p = 0; p < 4; ++p) {
@@ -2812,19 +2829,19 @@ inline bool sample_hair_bsdf_gpu(
     }
     float vp = hf.v[p_sel];
     float ux = clamp(u_m.x, 1e-6f, 1.0f - 1e-6f);
-    float cos_th = clamp(1.0f + vp * log(max(ux + (1.0f - ux) * exp(-2.0f / vp), 1e-30f)), -1.0f, 1.0f);
+    float cos_th = clamp(1.0f + vp * log(max(ux + (1.0f - ux) * exp(-2.0f * hf.inv_v[p_sel]), 1e-30f)), -1.0f, 1.0f);
     float sin_th = sqrt(max(1.0f - cos_th * cos_th, 0.0f));
     float sin_ti = clamp(-cos_th * hf.sin_to_p[p_sel] + sin_th * cos(TAU * u_m.y) * hf.cos_to_p[p_sel], -0.9999f, 0.9999f);
     float cos_ti = sqrt(max(1.0f - sin_ti * sin_ti, 1e-6f));
-    float dphi = (p_sel < 3) ? hair_sample_trimmed_logistic(u_phi, hf.s) : ((2.0f * u_phi - 1.0f) * PI);
-    float phi = hair_wrap_pi(hair_phi_p(p_sel, hf.gamma_o, hf.gamma_t) + dphi);
+    float dphi = (p_sel < 3) ? hair_sample_trimmed_logistic(u_phi, hf.s, hf.cmin, hf.cspan) : ((2.0f * u_phi - 1.0f) * PI);
+    float base_phi = (p_sel < 3) ? hf.phi_p[p_sel] : (hf.phi_p[2] + (hf.phi_p[1] - hf.phi_p[0]));
+    float phi = hair_wrap_pi(base_phi + dphi);
     out_wi = normalize(hf.u_t * sin_ti + (hf.u_x * cos(phi) + hf.u_y * sin(phi)) * cos_ti);
 
     float3 s_sum = float3(0.0f);
     float p_sum = 0.0f;
     for (int p = 0; p < 4; ++p) {
-        float mn = hair_mp(cos_ti, hf.cos_to_p[p], sin_ti, hf.sin_to_p[p], hf.v[p])
-            * hair_np(phi, p, hf.s, hf.gamma_o, hf.gamma_t);
+        float mn = hair_mp_cached(cos_ti, sin_ti, hf, p) * hair_np_cached(phi, hf, p);
         s_sum += hf.ap[p] * mn;
         p_sum += hf.ap_pdf[p] * mn;
     }
@@ -2841,22 +2858,31 @@ inline float3 hair_exit_origin_gpu(
     device const uint* tri_mats,
     device const GpuInstance* instances,
     device const GpuMaterial* mats,
-    device const GpuTexDesc* descs,
-    device const uchar* pixels,
     float3 pos, float3 geom_n, float3 wi
 ) {
     if (dot(geom_n, wi) >= 0.0f) {
         return pos + geom_n * 2e-4f;
     }
     float3 o_in = pos - geom_n * 2e-5f;
-    HitInfo eh;
-    if (hw_closest(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o_in, wi, 1e-6f, 0.025f, eh, false, MASK_ALL_VISIBLE)) {
-        GpuInstance ei = instances[eh.inst_id];
-        uint m_idx = resolve_mat_idx(ei, eh.prim_id, tri_mats);
+    // Direct single-pass hardware ray against hair instances only (skips 160k+ head/body tris &
+    // skips the front-face silhouette tie-break since exiting a hair tube intentionally hits a back face).
+    ray r;
+    r.origin = o_in;
+    r.direction = wi;
+    r.min_distance = 1e-6f;
+    r.max_distance = 0.0045f;
+    intersector<triangle_data, instancing> inter;
+    inter.assume_geometry_type(geometry_type::triangle);
+    inter.force_opacity(forced_opacity::opaque);
+    inter.set_triangle_cull_mode(triangle_cull_mode::none);
+    auto res = inter.intersect(r, accel, MASK_HAIR | MASK_OPAQUE_NOSHADOW);
+    if (res.type == intersection_type::triangle) {
+        GpuInstance ei = instances[res.instance_id];
+        uint m_idx = resolve_mat_idx(ei, res.primitive_id, tri_mats);
         if ((as_type<uint>(mats[m_idx].tex_ids_b.w) & (1u << 16)) != 0u) {
             uint voff = as_type<uint>(ei.nrm_r0.w);
             uint toff = as_type<uint>(ei.nrm_r1.w);
-            uint ib = (toff + eh.prim_id) * 3u;
+            uint ib = (toff + res.primitive_id) * 3u;
             bool is_st = (ei.meta.y & 16u) != 0u;
             float3 de1 = verts[voff + tri_indices[ib + 1u]].pos_u.xyz - verts[voff + tri_indices[ib]].pos_u.xyz;
             float3 de2 = verts[voff + tri_indices[ib + 2u]].pos_u.xyz - verts[voff + tri_indices[ib]].pos_u.xyz;
@@ -2864,7 +2890,7 @@ inline float3 hair_exit_origin_gpu(
             bool mir = !is_st && dot(ei.xform_r0.xyz, cross(ei.xform_r1.xyz, ei.xform_r2.xyz)) < 0.0f;
             if (mir) gn_e = -gn_e;
             if (dot(wi, gn_e) > 0.0f) {
-                return o_in + wi * (eh.t + 2e-5f);
+                return o_in + wi * (res.distance + 2e-5f);
             }
         }
     }
@@ -3137,6 +3163,13 @@ inline void eval_mnee_caustic_gpu(
     float3 x0 = sp.pos + sp.geom_n * 2e-4f;
     float3 x_l = is_dir ? float3(0.0f) : (x0 + seed_wi * seed_dist);
     float seed_max_t = is_dir ? 1e6f : max(seed_dist - 2e-4f, 1e-4f);
+
+    // Fast hardware reject: MNEE seed chains MUST pass through a transmissive caustic caster.
+    // Testing MASK_TRANS_SHADOW alone skips 99%+ of shadowed non-caustic pixels (e.g. skin/cloth/hair
+    // in a portrait with refractive eye corneas) without traversing opaque/hair BLASes at all.
+    if (!hw_occluded(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, x0, seed_wi, 1e-4f, seed_max_t, MASK_TRANS_SHADOW)) {
+        return;
+    }
 
     // 1. Seed chain discovery along straight line x0 -> light (1 or 2 caustic-caster interfaces)
     MneeVertex v0, v1;
@@ -3497,6 +3530,110 @@ inline float light_proxy_weight(GpuLight l, float3 pos, float3 n) {
     return (col_l * area * ndl * cos_l) / ((d2 + area) * pick_p);
 }
 
+inline float light_proxy_weight_omni(GpuLight l, float3 pos) {
+    int kind = int(l.pos_kind.w + 0.5f);
+    float pick_p = max(l.cdf_info.x, 1e-6f);
+    float col_l = max(luma(l.color_sy.xyz), 1e-5f);
+    if (kind == 0) {
+        return col_l / pick_p;
+    }
+    float3 to_l = l.pos_kind.xyz - pos;
+    float d2 = max(dot(to_l, to_l), 1e-4f);
+    if (kind <= 2) {
+        return col_l / ((d2 + l.profile.w) * pick_p);
+    }
+    float area = (kind == 4) ? max(l.color_sy.w, 1e-4f) : max(l.up_sx.w * l.color_sy.w, 1e-4f);
+    float3 dir = to_l * rsqrt(d2);
+    float cos_l = max(dot(-dir, l.dir_power.xyz), 0.05f);
+    return (col_l * area * cos_l) / ((d2 + area) * pick_p);
+}
+
+// Raw proxy irradiance (without `/ pick_p`) for exact deterministic all-light enumeration (n_lights <= 8).
+inline float light_proxy_target(GpuLight l, float3 pos, float3 n, bool omni) {
+    int kind = int(l.pos_kind.w + 0.5f);
+    float col_l = max(luma(l.color_sy.xyz), 1e-5f);
+    if (kind == 0) {
+        float ndl = omni ? 1.0f : max(dot(n, normalize(-l.dir_power.xyz)), 0.01f);
+        return col_l * ndl;
+    }
+    float3 to_l = l.pos_kind.xyz - pos;
+    float d2 = max(dot(to_l, to_l), 1e-4f);
+    float inv_d = rsqrt(d2);
+    float3 dir = to_l * inv_d;
+    if (kind <= 2) {
+        float ndl = omni ? 1.0f : max(dot(n, dir), 0.01f);
+        return (col_l * ndl) / (d2 + l.profile.w);
+    }
+    float area = (kind == 4) ? max(l.color_sy.w, 1e-4f) : max(l.up_sx.w * l.color_sy.w, 1e-4f);
+    float ndl = omni ? 1.0f : max(dot(n, dir), 0.015f);
+    float cos_l = max(dot(-dir, l.dir_power.xyz), 0.02f);
+    return (col_l * area * ndl * cos_l) / (d2 + area);
+}
+
+// Unbiased light selector:
+// - For n_lights <= 8, deterministically evaluates EVERY light (zero missed lights, zero wasted
+//   unlinked picks, exact MIS parity via `ris_mul = (cdf_i * w_sum) / w_i`).
+// - For n_lights > 8, falls back to 4-candidate CDF RIS at bounce 0 and CDF otherwise.
+inline bool select_light_ris_gpu(
+    device const GpuLight* lights,
+    uint n_lights,
+    uint bounce,
+    float3 pos,
+    float3 n,
+    bool omni,
+    uint obj_id,
+    device const uint2* obj_link_masks,
+    thread uint& rng,
+    thread uint& out_li,
+    thread float& out_ris_mul
+) {
+    if (n_lights == 0u) return false;
+    if (n_lights <= 8u) {
+        uint li = 0u;
+        float win_w = 0.0f;
+        float w_sum = 0.0f;
+        for (uint c = 0u; c < n_lights; ++c) {
+            if (!light_illuminates_gpu(lights[c], obj_id, obj_link_masks)) continue;
+            float cw = light_proxy_target(lights[c], pos, n, omni);
+            w_sum += cw;
+            if (w_sum > 0.0f && rng_f32(rng) * w_sum <= cw) {
+                li = c;
+                win_w = cw;
+            }
+        }
+        if (win_w <= 1e-12f || w_sum <= 1e-12f) return false;
+        out_li = li;
+        out_ris_mul = (lights[li].cdf_info.x * w_sum) / win_w;
+        return true;
+    }
+    uint li = pick_light_cdf(lights, n_lights, rng_f32(rng));
+    float ris_mul = 1.0f;
+    if (bounce == 0u) {
+        float win_w = light_illuminates_gpu(lights[li], obj_id, obj_link_masks)
+            ? (omni ? light_proxy_weight_omni(lights[li], pos) : light_proxy_weight(lights[li], pos, n))
+            : 0.0f;
+        float w_sum = win_w;
+        for (uint c_i = 1u; c_i < 4u; ++c_i) {
+            uint cand = pick_light_cdf(lights, n_lights, rng_f32(rng));
+            float cw = light_illuminates_gpu(lights[cand], obj_id, obj_link_masks)
+                ? (omni ? light_proxy_weight_omni(lights[cand], pos) : light_proxy_weight(lights[cand], pos, n))
+                : 0.0f;
+            w_sum += cw;
+            if (w_sum > 0.0f && rng_f32(rng) * w_sum <= cw) {
+                li = cand;
+                win_w = cw;
+            }
+        }
+        if (win_w > 1e-9f) {
+            ris_mul = (w_sum * 0.25f) / win_w;
+        }
+    }
+    if (!light_illuminates_gpu(lights[li], obj_id, obj_link_masks)) return false;
+    out_li = li;
+    out_ris_mul = ris_mul;
+    return true;
+}
+
 inline float3 shadow_transmittance(instance_acceleration_structure accel, uint flags,
                                    device const GpuVertex* verts, device const uint* tri_indices,
                                    device const uint* tri_mats, device const GpuInstance* instances,
@@ -3543,8 +3680,8 @@ inline float3 shadow_transmittance(instance_acceleration_structure accel, uint f
     if ((flags & 1u) == 0u) {
         return hw_occluded(accel, masked, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_ALL_SHADOW) ? 0.0f : 1.0f;
     }
-    // Stage 1: Fast any-hit reject against pure opaque blockers + camera-invisible flag cards.
-    if (hw_occluded(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_OPAQUE_SHADOW | MASK_FLAG_SHADOW)) {
+    // Stage 1: Fast any-hit reject against pure opaque blockers, hair strands, and camera-invisible flag cards.
+    if (hw_occluded(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_OPAQUE_SHADOW | MASK_FLAG_SHADOW | MASK_HAIR)) {
         return float3(0.0f);
     }
     // Stage 2: Only traverse transmissive (and alpha-masked) instances if no opaque blocker hit.
@@ -4588,12 +4725,33 @@ inline bool hw_closest_same_oid(
     thread HitInfo& out_hit
 ) {
     float cur_min = t_min;
+    // Direct single-pass intersection masked to MASK_NO_HAIR_VISIBLE: skips all hair strands in
+    // hardware and skips the front-face silhouette tie-break (internal SSS rays exit via back faces).
+    intersector<triangle_data, instancing> inter;
+    inter.assume_geometry_type(geometry_type::triangle);
+    inter.force_opacity(forced_opacity::opaque);
+    inter.set_triangle_cull_mode(triangle_cull_mode::none);
     for (uint k = 0u; k < 8u; ++k) {
         if (cur_min >= t_max) return false;
-        HitInfo h;
-        if (!hw_closest(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o, d, cur_min, t_max, h, false, MASK_ALL_VISIBLE)) {
+        ray r;
+        r.origin = o;
+        r.direction = d;
+        r.min_distance = cur_min;
+        r.max_distance = t_max;
+        auto res = inter.intersect(r, accel, MASK_NO_HAIR_VISIBLE);
+        if (res.type != intersection_type::triangle) {
             return false;
         }
+        if (has_mask && !tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, false)) {
+            cur_min = res.distance + 1e-4f;
+            continue;
+        }
+        HitInfo h;
+        h.t = res.distance;
+        h.u = res.triangle_barycentric_coord.x;
+        h.v = res.triangle_barycentric_coord.y;
+        h.inst_id = res.instance_id;
+        h.prim_id = res.primitive_id;
         if (gpu_hit_oid(h, tri_mats, instances) == target_oid) {
             out_hit = h;
             return true;
@@ -5590,6 +5748,118 @@ kernel void kernel_pathtrace(
                 float3 sh_o = sp.pos + sp.geom_n * 2e-4f;
                 bool is_hair = FC_HAS_HAIR && ((sp.material_flags & (1u << 16)) != 0u);
                 uint shadow_flags = (bounce >= 2u) ? (fp.opts.x & ~1u) : fp.opts.x;
+
+                // Isolated hair path: keeps HairFrameGpu registers strictly scoped so non-hair
+                // paths (PBR / Glass / Random-Walk SSS) pay zero register-pressure spill.
+                if (is_hair) {
+                    HairFrameGpu hair_frame = build_hair_frame_gpu(sp, wo);
+                    if (FC_HAS_LIGHTS && n_lights > 0u) {
+                        uint li = 0u;
+                        float ris_mul = 1.0f;
+                        if (select_light_ris_gpu(lights, n_lights, bounce, sh_o, sp.n, true, sp.obj_id, obj_link_masks, rng, li, ris_mul)) {
+                            float l_pick_pdf = lights[li].cdf_info.x;
+                            float3 wi, lrad;
+                            float ldist, lpdf;
+                            bool is_d;
+                            if (sample_gpu_light(lights[li], sh_o, rng_f32_2(rng), wi, ldist, lrad, lpdf, is_d, tex_descs, tex_pixels)) {
+                                float3 fs = float3(0.0f);
+                                float hair_pdf_l = 0.0f;
+                                eval_hair_bsdf_frame_gpu(hair_frame, wi, fs, hair_pdf_l);
+                                float p_src = max(lpdf * l_pick_pdf, 1e-6f);
+                                float3 scale_l = thru * lrad * (ris_mul / p_src);
+                                float3 unocc = fs * scale_l;
+                                if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
+                                    sh_tests_f += 1.0f;
+                                    float3 sh_o_use = hair_exit_origin_gpu(accel, verts, tri_indices, tri_mats, instances, mats, sp.pos, sp.geom_n, wi);
+                                    float sh_max_t = max(ldist - 1e-4f, 1e-4f);
+                                    float3 tr = shadow_transmittance(accel, shadow_flags, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o_use, wi, sh_max_t, as_type<uint>(lights[li].shape.w), obj_link_masks);
+                                    if (any(tr > 0.0f)) {
+                                        if (FC_HAS_VOXEL_VOL) {
+                                            tr *= voxel_transmittance_gpu(voxel_data, sh_o_use, wi, 1e-4f, ldist, rng);
+                                        }
+                                        if (FC_HAS_FOG && env_hdr->vol_sigma.w > 1e-6f) {
+                                            tr *= exp(-vol_optical_depth(sh_o_use, wi, min(ldist, env_hdr->vol_params.y), *env_hdr));
+                                        }
+                                        scale_l *= tr;
+                                        float w_mis = is_d ? 1.0f : power_heuristic(p_src, hair_pdf_l);
+                                        float3 c = clamp_path(unocc * tr * w_mis, bounce, fp.path_clamp);
+                                        rad += c;
+                                        if (FC_HAS_LIGHT_GROUPS) lg_rad[as_type<uint>(lights[li].cdf_info.w) & 7u] += c;
+                                        if (bounce == 0u) {
+                                            s_spec += fs * scale_l * w_mis;
+                                        } else if (first_is_spec) {
+                                            s_spec += c;
+                                        } else {
+                                            s_diff += c;
+                                        }
+                                    } else {
+                                        sh_hits_f += 1.0f;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!FC_FLAT_ENV && as_type<float>(env_hdr->dims.z) > 1e-6f) {
+                        float3 wi_e, erad;
+                        float epdf;
+                        sample_env(rng_f32_2(rng), *env_hdr, env_pix, env_row_cdf, env_cond_cdf, wi_e, erad, epdf);
+                        float3 fs = float3(0.0f);
+                        float hair_pdf_e = 0.0f;
+                        eval_hair_bsdf_frame_gpu(hair_frame, wi_e, fs, hair_pdf_e);
+                        float3 scale_e = thru * erad * (1.0f / epdf);
+                        float3 unocc = fs * scale_e;
+                        if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
+                            float3 sh_o_use = hair_exit_origin_gpu(accel, verts, tri_indices, tri_mats, instances, mats, sp.pos, sp.geom_n, wi_e);
+                            float3 tr = shadow_transmittance(accel, shadow_flags, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o_use, wi_e, 1e6f, 0xFFFFFFFFu, obj_link_masks);
+                            if (any(tr > 0.0f)) {
+                                if (FC_HAS_VOXEL_VOL) {
+                                    tr *= voxel_transmittance_gpu(voxel_data, sh_o_use, wi_e, 1e-4f, 1e6f, rng);
+                                }
+                                if (FC_HAS_FOG && env_hdr->vol_sigma.w > 1e-6f) {
+                                    tr *= exp(-vol_optical_depth(sh_o_use, wi_e, env_hdr->vol_params.y, *env_hdr));
+                                }
+                                scale_e *= tr;
+                                float w_mis = power_heuristic(epdf, hair_pdf_e);
+                                float3 c = clamp_path(unocc * tr * w_mis, bounce, fp.path_clamp);
+                                rad += c;
+                                if (FC_HAS_LIGHT_GROUPS) lg_rad[0] += c;
+                                if (bounce == 0u) {
+                                    s_spec += fs * scale_e * w_mis;
+                                } else if (first_is_spec) {
+                                    s_spec += c;
+                                } else {
+                                    s_diff += c;
+                                }
+                            }
+                        }
+                    }
+                    if (bounce == max_b) break;
+                    if (bounce == 0u) first_is_spec = true;
+                    float3 wi, hw;
+                    float hpdf;
+                    float u_lobe_h = rng_f32(rng);
+                    float2 u_m_h = rng_f32_2(rng);
+                    if (!sample_hair_bsdf_frame_gpu(hair_frame, u_lobe_h, u_m_h, rng_f32(rng), wi, hw, hpdf)) break;
+                    thru *= hw;
+                    last_delta = false;
+                    last_pdf = hpdf;
+                    min_r = max(min_r, min(sp.roughness, 0.35f));
+                    ray_o = hair_exit_origin_gpu(accel, verts, tri_indices, tri_mats, instances, mats, sp.pos, sp.geom_n, wi);
+                    if (bounce >= 1u) {
+                        float max_thru = max(max(thru.x, thru.y), thru.z);
+                        if (bounce >= 2u || max_thru < 0.95f) {
+                            float p_surv = clamp(max_thru, 0.05f, 0.95f);
+                            if (rng_f32(rng) > p_surv) break;
+                            thru *= (1.0f / p_surv);
+                        }
+                    }
+                    last_hit_oid = sp.obj_id;
+                    ray_d = wi;
+                    t_min = 1e-4f;
+                    t_max = 1e6f;
+                    continue;
+                }
+
                 bool nee_transmits = FC_HAS_TRANS && (
                     ((sp.trans_w > 1e-4f) && (sp.metalness < 0.9999f) && (sp.roughness >= 0.04f))
                     || ((sp.diff_trans_w > 1e-4f) && (sp.metalness < 0.9999f))
@@ -5597,62 +5867,35 @@ kernel void kernel_pathtrace(
                 float3 rad_before_nee = rad;
                 uint surf_gcell = 0u;
                 bool surf_guide_ok = false;
-                if (guide_use && !is_hair && sp.roughness >= 0.25f && sp.diff_trans_w < 0.01f && (!FC_HAS_TRANS || sp.trans_w < 0.01f) && (!FC_HAS_SSS || !sp.sss_walk_active)) {
+                if (guide_use && sp.roughness >= 0.25f && sp.diff_trans_w < 0.01f && (!FC_HAS_TRANS || sp.trans_w < 0.01f) && (!FC_HAS_SSS || !sp.sss_walk_active)) {
                     surf_gcell = guide_cell_index(sp.pos, guide_inv_cell);
                     surf_guide_ok = (guide_cdf[surf_gcell * GUIDE_BINS + 15u] > 0.5f);
                 }
 
-                // Direct Analytical Light NEE: Zero-register 4-candidate light-index RIS at bounce 0 (>2 lights), Power-CDF otherwise
+                // Direct Analytical Light NEE: Exact all-light light-link-aware importance sampling for <= 8 lights
+                // (zero missed key/fill lights under bright rim lights, zero wasted unlinked rays at every bounce).
                 if (FC_HAS_LIGHTS && n_lights > 0u) {
-                    uint li = pick_light_cdf(lights, n_lights, rng_f32(rng));
+                    uint li = 0u;
                     float ris_mul = 1.0f;
-                    if (bounce == 0u && n_lights > 2u && !is_hair) {
-                        uint ris_m = min(n_lights, 4u);
-                        float win_w = light_illuminates_gpu(lights[li], sp.obj_id, obj_link_masks)
-                            ? light_proxy_weight(lights[li], sh_o, sp.n)
-                            : 0.0f;
-                        float w_sum = win_w;
-                        for (uint c_i = 1u; c_i < ris_m; ++c_i) {
-                            uint cand = pick_light_cdf(lights, n_lights, rng_f32(rng));
-                            float cw = light_illuminates_gpu(lights[cand], sp.obj_id, obj_link_masks)
-                                ? light_proxy_weight(lights[cand], sh_o, sp.n)
-                                : 0.0f;
-                            w_sum += cw;
-                            if (w_sum > 0.0f && rng_f32(rng) * w_sum <= cw) {
-                                li = cand;
-                                win_w = cw;
-                            }
-                        }
-                        if (win_w > 1e-9f) {
-                            ris_mul = (w_sum / float(ris_m)) / win_w;
-                        }
-                    }
+                    if (select_light_ris_gpu(lights, n_lights, bounce, sh_o, sp.n, nee_transmits, sp.obj_id, obj_link_masks, rng, li, ris_mul)) {
                     float l_pick_pdf = lights[li].cdf_info.x;
                     float3 wi, lrad;
                     float ldist, lpdf;
                     bool is_d;
-                    if (light_illuminates_gpu(lights[li], sp.obj_id, obj_link_masks) &&
-                        sample_gpu_light(lights[li], sh_o, rng_f32_2(rng), wi, ldist, lrad, lpdf, is_d, tex_descs, tex_pixels)) {
+                    if (sample_gpu_light(lights[li], sh_o, rng_f32_2(rng), wi, ldist, lrad, lpdf, is_d, tex_descs, tex_pixels)) {
                         float ndl = dot(sp.n, wi);
-                        if (is_hair || ndl > 1e-5f || (nee_transmits && ndl < -1e-5f)) {
+                        if (ndl > 1e-5f || (nee_transmits && ndl < -1e-5f)) {
                             float3 fd = float3(0.0f), fs = float3(0.0f);
-                            float hair_pdf_l = 0.0f;
-                            if (is_hair) {
-                                eval_hair_bsdf_gpu(sp, wo, wi, fs, hair_pdf_l);
-                            } else {
-                                eval_bsdf_pbr_split(sp, wo, wi, fd, fs);
-                            }
+                            eval_bsdf_pbr_split(sp, wo, wi, fd, fs);
                             float3 f = fd + fs;
                             float p_src = max(lpdf * l_pick_pdf, 1e-6f);
-                            float cos_fac = is_hair ? 1.0f : abs(ndl);
+                            float cos_fac = abs(ndl);
                             float3 scale_l = thru * lrad * ((cos_fac * ris_mul) / p_src);
                             float3 unocc = f * scale_l;
                             if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
                                 sh_tests_f += 1.0f;
-                                bool below = !is_hair && (dot(sp.geom_n, wi) < 0.0f);
-                                float3 sh_o_use = is_hair
-                                    ? hair_exit_origin_gpu(accel, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sp.pos, sp.geom_n, wi)
-                                    : (below ? (sp.pos - sp.geom_n * 2e-4f) : sh_o);
+                                bool below = (dot(sp.geom_n, wi) < 0.0f);
+                                float3 sh_o_use = below ? (sp.pos - sp.geom_n * 2e-4f) : sh_o;
                                 uint sh_flags_use = below ? (shadow_flags & ~1u) : shadow_flags;
                                 float sh_max_t = max(ldist - (below ? 5e-4f : 1e-4f), 1e-4f);
                                 float3 tr = shadow_transmittance(accel, sh_flags_use, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o_use, wi, sh_max_t, as_type<uint>(lights[li].shape.w), obj_link_masks);
@@ -5664,7 +5907,7 @@ kernel void kernel_pathtrace(
                                         tr *= exp(-vol_optical_depth(sh_o_use, wi, min(ldist, env_hdr->vol_params.y), *env_hdr));
                                     }
                                     scale_l *= tr;
-                                    float bpdf_l = is_hair ? hair_pdf_l : eval_bsdf_pdf_pbr(sp, wo, wi);
+                                    float bpdf_l = eval_bsdf_pdf_pbr(sp, wo, wi);
                                     if (surf_guide_ok) {
                                         bpdf_l = 0.5f * bpdf_l + 0.5f * guide_eval_pdf(guide_cdf, surf_gcell, wi);
                                     }
@@ -5683,7 +5926,7 @@ kernel void kernel_pathtrace(
                                     }
                                 } else {
                                     sh_hits_f += 1.0f;
-                                    if (FC_HAS_CAUSTICS && !is_hair) {
+                                    if (FC_HAS_CAUSTICS) {
                                         float3 mc_d, mc_s;
                                         eval_mnee_caustic_gpu(
                                             accel, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels,
@@ -5708,6 +5951,7 @@ kernel void kernel_pathtrace(
                             }
                         }
                     }
+                    }
                 }
 
                 // Environment O(1) Alias / 2D CDF NEE (MIS) — skipped on uniform flat skies
@@ -5716,23 +5960,16 @@ kernel void kernel_pathtrace(
                     float epdf;
                     sample_env(rng_f32_2(rng), *env_hdr, env_pix, env_row_cdf, env_cond_cdf, wi_e, erad, epdf);
                     float ndl = dot(sp.n, wi_e);
-                    if (is_hair || ndl > 1e-5f || (nee_transmits && ndl < -1e-5f)) {
+                    if (ndl > 1e-5f || (nee_transmits && ndl < -1e-5f)) {
                         float3 fd = float3(0.0f), fs = float3(0.0f);
-                        float hair_pdf_e = 0.0f;
-                        if (is_hair) {
-                            eval_hair_bsdf_gpu(sp, wo, wi_e, fs, hair_pdf_e);
-                        } else {
-                            eval_bsdf_pbr_split(sp, wo, wi_e, fd, fs);
-                        }
+                        eval_bsdf_pbr_split(sp, wo, wi_e, fd, fs);
                         float3 f = fd + fs;
-                        float cos_fac_e = is_hair ? 1.0f : abs(ndl);
+                        float cos_fac_e = abs(ndl);
                         float3 scale_e = thru * erad * (cos_fac_e / epdf);
                         float3 unocc = f * scale_e;
                         if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
-                            bool below = !is_hair && (dot(sp.geom_n, wi_e) < 0.0f);
-                            float3 sh_o_use = is_hair
-                                ? hair_exit_origin_gpu(accel, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sp.pos, sp.geom_n, wi_e)
-                                : (below ? (sp.pos - sp.geom_n * 2e-4f) : sh_o);
+                            bool below = (dot(sp.geom_n, wi_e) < 0.0f);
+                            float3 sh_o_use = below ? (sp.pos - sp.geom_n * 2e-4f) : sh_o;
                             uint sh_flags_use = below ? (shadow_flags & ~1u) : shadow_flags;
                             float3 tr = shadow_transmittance(accel, sh_flags_use, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o_use, wi_e, 1e6f, 0xFFFFFFFFu, obj_link_masks);
                             if (any(tr > 0.0f)) {
@@ -5743,7 +5980,7 @@ kernel void kernel_pathtrace(
                                     tr *= exp(-vol_optical_depth(sh_o_use, wi_e, env_hdr->vol_params.y, *env_hdr));
                                 }
                                 scale_e *= tr;
-                                float bpdf_e = is_hair ? hair_pdf_e : eval_bsdf_pdf_pbr(sp, wo, wi_e);
+                                float bpdf_e = eval_bsdf_pdf_pbr(sp, wo, wi_e);
                                 if (surf_guide_ok) {
                                     bpdf_e = 0.5f * bpdf_e + 0.5f * guide_eval_pdf(guide_cdf, surf_gcell, wi_e);
                                 }
@@ -5786,17 +6023,7 @@ kernel void kernel_pathtrace(
                 bool picked_guide = use_guide_here && (rng_f32(rng) < 0.5f);
 
                 float3 wi;
-                if (is_hair) {
-                    if (bounce == 0u) first_is_spec = true;
-                    float3 hw;
-                    float hpdf;
-                    if (!sample_hair_bsdf_gpu(sp, wo, u_lobe, u_b, rng_f32(rng), wi, hw, hpdf)) break;
-                    thru *= hw;
-                    last_delta = false;
-                    last_pdf = hpdf;
-                    min_r = max(min_r, min(sp.roughness, 0.35f));
-                    ray_o = hair_exit_origin_gpu(accel, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sp.pos, sp.geom_n, wi);
-                } else if (picked_guide) {
+                if (picked_guide) {
                     if (bounce == 0u) first_is_spec = false;
                     float gpdf = 0.0f;
                     wi = guide_sample_dir(guide_cdf, surf_gcell, u_lobe, u_b, gpdf);
@@ -5942,20 +6169,21 @@ kernel void kernel_pathtrace(
                         float3 exit_norm = sss_exit_norm_rgb_gpu(sp);
                         float3 sh_exit = p_exit + gn_exit * 2e-4f;
 
-                        // Direct NEE at subsurface exit point (1-bounce backlit translucency & cheek bleed)
+                        // Direct NEE at subsurface exit point (exact all-light light-link-aware importance sampling)
                         if (FC_HAS_LIGHTS && n_lights > 0u) {
-                            uint li = pick_light_cdf(lights, n_lights, rng_f32(rng));
+                            uint li = 0u;
+                            float ris_mul_s = 1.0f;
+                            if (select_light_ris_gpu(lights, n_lights, bounce, sh_exit, n_exit, false, sp.obj_id, obj_link_masks, rng, li, ris_mul_s)) {
                             float l_pick_pdf = lights[li].cdf_info.x;
                             float3 wi_s, lrad_s;
                             float ldist_s, lpdf_s;
                             bool is_d_s;
-                            if (light_illuminates_gpu(lights[li], sp.obj_id, obj_link_masks) &&
-                                sample_gpu_light(lights[li], sh_exit, rng_f32_2(rng), wi_s, ldist_s, lrad_s, lpdf_s, is_d_s, tex_descs, tex_pixels)) {
+                            if (sample_gpu_light(lights[li], sh_exit, rng_f32_2(rng), wi_s, ldist_s, lrad_s, lpdf_s, is_d_s, tex_descs, tex_pixels)) {
                                 float ndl_s = dot(n_exit, wi_s);
                                 if (ndl_s > 1e-5f) {
                                     float p_src = max(lpdf_s * l_pick_pdf, 1e-6f);
                                     float3 f_exit = exit_norm * (sss_interface_transmission_gpu(sp, ndl_s) * INV_PI);
-                                    float3 unocc = thru * f_exit * lrad_s * (ndl_s / p_src);
+                                    float3 unocc = thru * f_exit * lrad_s * ((ndl_s * ris_mul_s) / p_src);
                                     if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
                                         sh_tests_f += 1.0f;
                                         float3 tr = shadow_transmittance(accel, shadow_flags, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_exit, wi_s, max(ldist_s - 1e-4f, 1e-4f), as_type<uint>(lights[li].shape.w), obj_link_masks);
@@ -5973,6 +6201,7 @@ kernel void kernel_pathtrace(
                                         }
                                     }
                                 }
+                            }
                             }
                         }
 

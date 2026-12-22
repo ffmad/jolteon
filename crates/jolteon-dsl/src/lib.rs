@@ -4,7 +4,7 @@
 use jolteon_ir::shader;
 
 use jolteon_bvh::SceneBvh;
-use jolteon_cpu::encode::{encode_openexr, encode_png_rgba};
+use jolteon_cpu::encode::{encode_openexr, encode_openexr_relight, encode_png_rgba};
 use jolteon_cpu::fixtures::{
     make_box, make_cylinder, make_plane, make_sphere, make_studio_cyclorama, make_torus,
 };
@@ -729,6 +729,18 @@ impl Session {
         }
         let r = self.last_render.as_ref().unwrap();
         encode_openexr(&r.buffers, &self.scene)
+    }
+
+    pub fn export_relight_exr(&mut self) -> Vec<u8> {
+        if self.last_render.is_none() {
+            let bvh = self.get_or_build_bvh();
+            let env = self.get_or_build_env();
+            self.last_render = Some(jolteon_cpu::render_scene_with_cache(
+                &self.scene, &bvh, &env, &self.config, &mut self.temporal,
+            ));
+        }
+        let r = self.last_render.as_ref().unwrap();
+        encode_openexr_relight(&r.buffers, &self.scene)
     }
 
     pub fn export_contact_sheet(&self, kind: &str) -> Result<Vec<u8>, String> {

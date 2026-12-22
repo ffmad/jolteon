@@ -898,3 +898,50 @@ pub fn resolve_to_rgba8(
     });
     out
 }
+
+/// Zero-allocation parallel linear-HDR slice tonemapper + sRGB RGBA8 resolver (for `relight_openexr`).
+pub fn resolve_linear_to_rgba8(
+    width: u32,
+    height: u32,
+    beauty: &[Vec3],
+    alpha: &[f32],
+    tm: ToneMapper,
+    exposure_ev: f32,
+    transparent_bg: bool,
+) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let exp_scale = 2.0f32.powf(exposure_ev);
+    let mut out = vec![0u8; w * h * 4];
+    let out_ptr = out.as_mut_ptr() as usize;
+
+    parallel_for_chunks(h, |y| {
+        let row = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut u8).add(y * w * 4), w * 4) };
+        for x in 0..w {
+            let idx = y * w + x;
+            let raw = beauty[idx];
+            let lin = if raw.is_finite() { raw * exp_scale } else { Vec3::ZERO };
+            let mapped = apply_tonemap(lin, tm);
+            let d1 = interleaved_gradient_noise(x as u32, y as u32);
+            let d2 = interleaved_gradient_noise(x as u32 + 17, y as u32 + 31);
+            let tpdf = (d1 - d2) * (1.0 / 255.0);
+            let sr = fast_linear_to_srgb(mapped.x);
+            let sg = fast_linear_to_srgb(mapped.y);
+            let sb = fast_linear_to_srgb(mapped.z);
+            let r = (sr + tpdf * (sr * 255.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let g = (sg + tpdf * (sg * 255.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let b = (sb + tpdf * (sb * 255.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let a = if transparent_bg {
+                alpha[idx].clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let o = x * 4;
+            row[o] = (r * 255.0 + 0.5) as u8;
+            row[o + 1] = (g * 255.0 + 0.5) as u8;
+            row[o + 2] = (b * 255.0 + 0.5) as u8;
+            row[o + 3] = (a * 255.0 + 0.5) as u8;
+        }
+    });
+    out
+}

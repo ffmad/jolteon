@@ -5,7 +5,7 @@
 //! - Pure-Rust OpenEXR 2.0 single-part scanline writer (`f16` RGBA/albedo/normal + `f32` Z + Cryptomatte)
 //! - Contact-sheet image composer (`turn6`, `4view`, `light_matrix`).
 
-use crate::postfx::{resolve_to_rgba8, RenderBuffers};
+use crate::postfx::{resolve_linear_to_rgba8, RenderBuffers};
 use jolteon_ir::{cryptomatte_hash_f32, f32_to_f16, Scene, ToneMapper, Vec3};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1040,12 +1040,23 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 
 /// Write a valid single-part uncompressed OpenEXR 2.0 file with linear `RGBA`, `albedo`, `normal` (`f16`),
 /// `Z` (`f32`), `CryptoObject00` & `CryptoMaterial00` (`f32` MurmurHash3_x86_32 ID + coverage), and optional
-/// additive `LightGroup_<name>.{R,G,B}` (`f16`) relighting AOV channels.
+/// additive `LightGroup_<name>.{R,G,B}` (`f16`) relighting AOV channels (parallel scanline encoding).
 pub fn encode_openexr(buf: &RenderBuffers, scene: &Scene) -> Vec<u8> {
+    encode_openexr_impl(buf, scene, false)
+}
+
+/// Write a compact single-part uncompressed OpenEXR 2.0 file containing ONLY linear `RGBA` (`f16`)
+/// and additive `LightGroup_<name>.{R,G,B}` (`f16`) channels — ~2.5–4× smaller & faster for
+/// zero-retrace `jolteon relight` workflows when Cryptomatte/Z/albedo/normal are not needed.
+pub fn encode_openexr_relight(buf: &RenderBuffers, scene: &Scene) -> Vec<u8> {
+    encode_openexr_impl(buf, scene, true)
+}
+
+fn encode_openexr_impl(buf: &RenderBuffers, scene: &Scene, compact_relight: bool) -> Vec<u8> {
     let w = buf.width as usize;
     let h = buf.height as usize;
 
-    #[derive(Clone)]
+    #[derive(Clone, Copy)]
     enum ChSrc {
         Alpha,
         Beauty(usize),
@@ -1062,22 +1073,26 @@ pub fn encode_openexr(buf: &RenderBuffers, scene: &Scene) -> Vec<u8> {
         ("B".into(), 1, ChSrc::Beauty(2)),
         ("G".into(), 1, ChSrc::Beauty(1)),
         ("R".into(), 1, ChSrc::Beauty(0)),
-        ("CryptoObject00.A".into(), 2, ChSrc::CryptoObj(3)),
-        ("CryptoObject00.B".into(), 2, ChSrc::CryptoObj(2)),
-        ("CryptoObject00.G".into(), 2, ChSrc::CryptoObj(1)),
-        ("CryptoObject00.R".into(), 2, ChSrc::CryptoObj(0)),
-        ("CryptoMaterial00.A".into(), 2, ChSrc::CryptoMat(3)),
-        ("CryptoMaterial00.B".into(), 2, ChSrc::CryptoMat(2)),
-        ("CryptoMaterial00.G".into(), 2, ChSrc::CryptoMat(1)),
-        ("CryptoMaterial00.R".into(), 2, ChSrc::CryptoMat(0)),
-        ("Z".into(), 2, ChSrc::Depth),
-        ("albedo.B".into(), 1, ChSrc::Albedo(2)),
-        ("albedo.G".into(), 1, ChSrc::Albedo(1)),
-        ("albedo.R".into(), 1, ChSrc::Albedo(0)),
-        ("normal.X".into(), 1, ChSrc::Normal(0)),
-        ("normal.Y".into(), 1, ChSrc::Normal(1)),
-        ("normal.Z".into(), 1, ChSrc::Normal(2)),
     ];
+    if !compact_relight {
+        channels.extend([
+            ("CryptoObject00.A".into(), 2, ChSrc::CryptoObj(3)),
+            ("CryptoObject00.B".into(), 2, ChSrc::CryptoObj(2)),
+            ("CryptoObject00.G".into(), 2, ChSrc::CryptoObj(1)),
+            ("CryptoObject00.R".into(), 2, ChSrc::CryptoObj(0)),
+            ("CryptoMaterial00.A".into(), 2, ChSrc::CryptoMat(3)),
+            ("CryptoMaterial00.B".into(), 2, ChSrc::CryptoMat(2)),
+            ("CryptoMaterial00.G".into(), 2, ChSrc::CryptoMat(1)),
+            ("CryptoMaterial00.R".into(), 2, ChSrc::CryptoMat(0)),
+            ("Z".into(), 2, ChSrc::Depth),
+            ("albedo.B".into(), 1, ChSrc::Albedo(2)),
+            ("albedo.G".into(), 1, ChSrc::Albedo(1)),
+            ("albedo.R".into(), 1, ChSrc::Albedo(0)),
+            ("normal.X".into(), 1, ChSrc::Normal(0)),
+            ("normal.Y".into(), 1, ChSrc::Normal(1)),
+            ("normal.Z".into(), 1, ChSrc::Normal(2)),
+        ]);
+    }
     for (gi, gname) in buf.light_group_names.iter().enumerate() {
         if gi < buf.light_groups.len() && buf.light_groups[gi].len() == w * h {
             channels.push((format!("LightGroup_{gname}.B"), 1, ChSrc::LightGroup(gi, 2)));
@@ -1089,7 +1104,9 @@ pub fn encode_openexr(buf: &RenderBuffers, scene: &Scene) -> Vec<u8> {
     channels.sort_by(|a, b| a.0.cmp(&b.0));
 
     let bytes_per_pixel: usize = channels.iter().map(|(_, t, _)| if *t == 1 { 2 } else { 4 }).sum();
-    let mut out = Vec::with_capacity(w * h * bytes_per_pixel + 8192);
+    let scan_bytes = (w * bytes_per_pixel) as u32;
+    let line_stride = 8 + (scan_bytes as usize);
+    let mut out = Vec::with_capacity(h * line_stride + h * 8 + 4096);
     // Magic + Version 2 (single-part scanline)
     out.extend_from_slice(&[0x76, 0x2f, 0x31, 0x01]);
     out.extend_from_slice(&2u32.to_le_bytes());
@@ -1133,113 +1150,125 @@ pub fn encode_openexr(buf: &RenderBuffers, scene: &Scene) -> Vec<u8> {
     write_attr(&mut out, "screenWindowCenter", "v2f", &swc);
     write_attr(&mut out, "screenWindowWidth", "float", &1.0f32.to_le_bytes());
 
-    // Cryptomatte v1.2.0 manifest metadata: CryptoObject
-    let mut manifest = String::from("{");
-    let mut id_to_hash = vec![0.0f32; scene.objects.len() + 2];
-    for (i, obj) in scene.objects.iter().enumerate() {
-        let (h32, hf) = cryptomatte_hash_f32(&obj.name);
-        if (obj.id as usize) < id_to_hash.len() {
-            id_to_hash[obj.id as usize] = hf;
+    let mut id_to_hash: Vec<f32> = Vec::new();
+    let mut mid_to_hash: Vec<f32> = Vec::new();
+    if !compact_relight {
+        // Cryptomatte v1.2.0 manifest metadata: CryptoObject
+        let mut manifest = String::from("{");
+        id_to_hash.resize(scene.objects.len() + 2, 0.0f32);
+        for (i, obj) in scene.objects.iter().enumerate() {
+            let (h32, hf) = cryptomatte_hash_f32(&obj.name);
+            if (obj.id as usize) < id_to_hash.len() {
+                id_to_hash[obj.id as usize] = hf;
+            }
+            if i > 0 { manifest.push(','); }
+            manifest.push_str(&format!("\"{}\":\"{:08x}\"", obj.name, h32));
         }
-        if i > 0 { manifest.push(','); }
-        manifest.push_str(&format!("\"{}\":\"{:08x}\"", obj.name, h32));
-    }
-    manifest.push('}');
-    write_attr(&mut out, "cryptomatte/f834d0a/conversion", "string", b"uint32_to_float32");
-    write_attr(&mut out, "cryptomatte/f834d0a/hash", "string", b"MurmurHash3_32");
-    write_attr(&mut out, "cryptomatte/f834d0a/name", "string", b"CryptoObject");
-    write_attr(&mut out, "cryptomatte/f834d0a/manifest", "string", manifest.as_bytes());
+        manifest.push('}');
+        write_attr(&mut out, "cryptomatte/f834d0a/conversion", "string", b"uint32_to_float32");
+        write_attr(&mut out, "cryptomatte/f834d0a/hash", "string", b"MurmurHash3_32");
+        write_attr(&mut out, "cryptomatte/f834d0a/name", "string", b"CryptoObject");
+        write_attr(&mut out, "cryptomatte/f834d0a/manifest", "string", manifest.as_bytes());
 
-    // Cryptomatte v1.2.0 manifest metadata: CryptoMaterial
-    let (mat_key_h, _) = cryptomatte_hash_f32("CryptoMaterial");
-    let mat_key_hex = format!("{mat_key_h:08x}");
-    let mat_key_prefix = &mat_key_hex[..7];
-    let mut mat_manifest = String::from("{");
-    let mut mid_to_hash = vec![0.0f32; scene.materials.len() + 2];
-    for (i, mat) in scene.materials.iter().enumerate() {
-        let mname = if mat.name.is_empty() { format!("material_{i}") } else { mat.name.clone() };
-        let (h32, hf) = cryptomatte_hash_f32(&mname);
-        mid_to_hash[i + 1] = hf;
-        if i > 0 { mat_manifest.push(','); }
-        mat_manifest.push_str(&format!("\"{mname}\":\"{h32:08x}\""));
+        // Cryptomatte v1.2.0 manifest metadata: CryptoMaterial
+        let (mat_key_h, _) = cryptomatte_hash_f32("CryptoMaterial");
+        let mat_key_hex = format!("{mat_key_h:08x}");
+        let mat_key_prefix = &mat_key_hex[..7];
+        let mut mat_manifest = String::from("{");
+        mid_to_hash.resize(scene.materials.len() + 2, 0.0f32);
+        for (i, mat) in scene.materials.iter().enumerate() {
+            let mname = if mat.name.is_empty() { format!("material_{i}") } else { mat.name.clone() };
+            let (h32, hf) = cryptomatte_hash_f32(&mname);
+            mid_to_hash[i + 1] = hf;
+            if i > 0 { mat_manifest.push(','); }
+            mat_manifest.push_str(&format!("\"{mname}\":\"{h32:08x}\""));
+        }
+        mat_manifest.push('}');
+        write_attr(&mut out, &format!("cryptomatte/{mat_key_prefix}/conversion"), "string", b"uint32_to_float32");
+        write_attr(&mut out, &format!("cryptomatte/{mat_key_prefix}/hash"), "string", b"MurmurHash3_32");
+        write_attr(&mut out, &format!("cryptomatte/{mat_key_prefix}/name"), "string", b"CryptoMaterial");
+        write_attr(&mut out, &format!("cryptomatte/{mat_key_prefix}/manifest"), "string", mat_manifest.as_bytes());
     }
-    mat_manifest.push('}');
-    write_attr(&mut out, &format!("cryptomatte/{mat_key_prefix}/conversion"), "string", b"uint32_to_float32");
-    write_attr(&mut out, &format!("cryptomatte/{mat_key_prefix}/hash"), "string", b"MurmurHash3_32");
-    write_attr(&mut out, &format!("cryptomatte/{mat_key_prefix}/name"), "string", b"CryptoMaterial");
-    write_attr(&mut out, &format!("cryptomatte/{mat_key_prefix}/manifest"), "string", mat_manifest.as_bytes());
 
     // End of header
     out.push(0);
 
-    // Line offset table placeholder
+    // Pre-populate exact line offset table and allocate full scanline block once for parallel encoding
     let offset_table_pos = out.len();
-    out.resize(offset_table_pos + h * 8, 0);
-
-    let scan_bytes = (w * bytes_per_pixel) as u32;
-    let has_mat_id = buf.mat_id.len() == w * h;
-
+    let data_start = offset_table_pos + h * 8;
+    out.resize(data_start + h * line_stride, 0);
     for y in 0..h {
-        let line_offset = out.len() as u64;
+        let line_offset = (data_start + y * line_stride) as u64;
         out[offset_table_pos + y * 8..offset_table_pos + (y + 1) * 8].copy_from_slice(&line_offset.to_le_bytes());
-        out.extend_from_slice(&(y as i32).to_le_bytes());
-        out.extend_from_slice(&scan_bytes.to_le_bytes());
+    }
 
+    let has_mat_id = buf.mat_id.len() == w * h;
+    let ch_srcs: Vec<ChSrc> = channels.iter().map(|(_, _, s)| *s).collect();
+    let encode_row = |y: usize, dst: &mut [u8]| {
+        dst[0..4].copy_from_slice(&(y as i32).to_le_bytes());
+        dst[4..8].copy_from_slice(&scan_bytes.to_le_bytes());
+        let mut p = 8usize;
         let row = y * w;
-        for (_, _, src) in &channels {
-            match *src {
+        for &src in &ch_srcs {
+            match src {
                 ChSrc::Alpha => {
-                    for x in 0..w { out.extend_from_slice(&f32_to_f16(buf.alpha[row + x]).to_le_bytes()); }
+                    for x in 0..w {
+                        let b = f32_to_f16(buf.alpha[row + x]).to_le_bytes();
+                        dst[p] = b[0]; dst[p + 1] = b[1]; p += 2;
+                    }
                 }
                 ChSrc::Beauty(c) => {
                     for x in 0..w {
                         let v = buf.beauty[row + x];
                         let val = if c == 0 { v.x } else if c == 1 { v.y } else { v.z };
-                        out.extend_from_slice(&f32_to_f16(val).to_le_bytes());
+                        let b = f32_to_f16(val).to_le_bytes();
+                        dst[p] = b[0]; dst[p + 1] = b[1]; p += 2;
                     }
                 }
                 ChSrc::CryptoObj(c) => match c {
                     0 => for x in 0..w {
                         let oid = buf.obj_id[row + x] as usize;
                         let hid = id_to_hash.get(oid).copied().unwrap_or(0.0);
-                        out.extend_from_slice(&hid.to_le_bytes());
+                        dst[p..p + 4].copy_from_slice(&hid.to_le_bytes()); p += 4;
                     },
                     1 => for x in 0..w {
                         let cov = if buf.obj_id[row + x] != 0 { 1.0f32 } else { 0.0f32 };
-                        out.extend_from_slice(&cov.to_le_bytes());
+                        dst[p..p + 4].copy_from_slice(&cov.to_le_bytes()); p += 4;
                     },
-                    _ => for _ in 0..w { out.extend_from_slice(&0.0f32.to_le_bytes()); },
+                    _ => { dst[p..p + w * 4].fill(0); p += w * 4; }
                 },
                 ChSrc::CryptoMat(c) => match c {
                     0 => for x in 0..w {
                         let mid = if has_mat_id { buf.mat_id[row + x] as usize } else { 0 };
                         let hid = mid_to_hash.get(mid).copied().unwrap_or(0.0);
-                        out.extend_from_slice(&hid.to_le_bytes());
+                        dst[p..p + 4].copy_from_slice(&hid.to_le_bytes()); p += 4;
                     },
                     1 => for x in 0..w {
                         let cov = if has_mat_id && buf.mat_id[row + x] != 0 { 1.0f32 } else { 0.0f32 };
-                        out.extend_from_slice(&cov.to_le_bytes());
+                        dst[p..p + 4].copy_from_slice(&cov.to_le_bytes()); p += 4;
                     },
-                    _ => for _ in 0..w { out.extend_from_slice(&0.0f32.to_le_bytes()); },
+                    _ => { dst[p..p + w * 4].fill(0); p += w * 4; }
                 },
                 ChSrc::Depth => {
                     for x in 0..w {
                         let z = if buf.depth[row + x].is_finite() { buf.depth[row + x] } else { 0.0 };
-                        out.extend_from_slice(&z.to_le_bytes());
+                        dst[p..p + 4].copy_from_slice(&z.to_le_bytes()); p += 4;
                     }
                 }
                 ChSrc::Albedo(c) => {
                     for x in 0..w {
                         let v = buf.albedo[row + x];
                         let val = if c == 0 { v.x } else if c == 1 { v.y } else { v.z };
-                        out.extend_from_slice(&f32_to_f16(val).to_le_bytes());
+                        let b = f32_to_f16(val).to_le_bytes();
+                        dst[p] = b[0]; dst[p + 1] = b[1]; p += 2;
                     }
                 }
                 ChSrc::Normal(c) => {
                     for x in 0..w {
                         let v = buf.normal[row + x];
                         let val = if c == 0 { v.x } else if c == 1 { v.y } else { v.z };
-                        out.extend_from_slice(&f32_to_f16(val).to_le_bytes());
+                        let b = f32_to_f16(val).to_le_bytes();
+                        dst[p] = b[0]; dst[p + 1] = b[1]; p += 2;
                     }
                 }
                 ChSrc::LightGroup(gi, c) => {
@@ -1247,10 +1276,44 @@ pub fn encode_openexr(buf: &RenderBuffers, scene: &Scene) -> Vec<u8> {
                     for x in 0..w {
                         let v = gbuf[row + x];
                         let val = if c == 0 { v.x } else if c == 1 { v.y } else { v.z };
-                        out.extend_from_slice(&f32_to_f16(val).to_le_bytes());
+                        let b = f32_to_f16(val).to_le_bytes();
+                        dst[p] = b[0]; dst[p + 1] = b[1]; p += 2;
                     }
                 }
             }
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let n_threads = std::thread::available_parallelism()
+            .map(|t| t.get())
+            .unwrap_or(4)
+            .clamp(1, 16);
+        let rows_per = (h + n_threads - 1) / n_threads;
+        if h >= 32 && n_threads > 1 && line_stride > 0 {
+            let scan_data = &mut out[data_start..];
+            std::thread::scope(|scope| {
+                for (ci, chunk) in scan_data.chunks_mut(rows_per * line_stride).enumerate() {
+                    let y0 = ci * rows_per;
+                    let encode_ref = &encode_row;
+                    scope.spawn(move || {
+                        for (dy, row_dst) in chunk.chunks_exact_mut(line_stride).enumerate() {
+                            encode_ref(y0 + dy, row_dst);
+                        }
+                    });
+                }
+            });
+        } else {
+            for y in 0..h {
+                encode_row(y, &mut out[data_start + y * line_stride..data_start + (y + 1) * line_stride]);
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        for y in 0..h {
+            encode_row(y, &mut out[data_start + y * line_stride..data_start + (y + 1) * line_stride]);
         }
     }
     out
@@ -1432,10 +1495,20 @@ pub fn decode_openexr_light_groups(bytes: &[u8]) -> Result<ExrLightGroups, Strin
         offsets.push(off);
     }
 
-    let mut beauty = vec![Vec3::ZERO; n];
-    let mut alpha = vec![1.0f32; n];
-    let mut groups: Vec<Vec<Vec3>> = (0..group_names.len()).map(|_| vec![Vec3::ZERO; n]).collect();
-
+    // Validate all scanline headers & map row_y -> payload start so scanlines can decode in parallel
+    let mut row_payload: Vec<usize> = vec![usize::MAX; h];
+    let mut ch_plan: Vec<(u32, usize, Dst)> = Vec::with_capacity(ch_dsts.len());
+    let mut scan_total_bytes = 0usize;
+    for &(ptype, dst) in &ch_dsts {
+        let elem_bytes = match ptype {
+            1 => 2usize,
+            0 | 2 => 4usize,
+            _ => return Err(format!("unsupported OpenEXR pixel type {ptype}")),
+        };
+        let span = w * elem_bytes;
+        ch_plan.push((ptype, scan_total_bytes, dst));
+        scan_total_bytes += span;
+    }
     for &off in &offsets {
         if off + 8 > bytes.len() {
             return Err("truncated OpenEXR scanline header".into());
@@ -1443,58 +1516,106 @@ pub fn decode_openexr_light_groups(bytes: &[u8]) -> Result<ExrLightGroups, Strin
         let y_coord = i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
         let data_size = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
         let row_y = (y_coord - y0) as usize;
-        if row_y >= h || off + 8 + data_size > bytes.len() {
+        if row_y >= h || off + 8 + data_size > bytes.len() || data_size < scan_total_bytes {
             return Err("corrupt OpenEXR scanline bounds".into());
         }
-        let mut rp = off + 8;
-        let row_base = row_y * w;
-        for &(ptype, dst) in &ch_dsts {
-            let elem_bytes = match ptype {
-                1 => 2usize,
-                0 | 2 => 4usize,
-                _ => return Err(format!("unsupported OpenEXR pixel type {ptype}")),
-            };
-            let span = w * elem_bytes;
-            if rp + span > off + 8 + data_size {
-                return Err("truncated OpenEXR scanline channel".into());
-            }
+        row_payload[row_y] = off + 8;
+    }
+
+    let mut beauty = vec![Vec3::ZERO; n];
+    let mut alpha = vec![1.0f32; n];
+    let mut groups: Vec<Vec<Vec3>> = (0..group_names.len()).map(|_| vec![Vec3::ZERO; n]).collect();
+
+    let decode_row = |row_y: usize, b_row: &mut [Vec3], a_row: &mut [f32], g_rows: &mut [&mut [Vec3]]| {
+        let base = row_payload[row_y];
+        if base == usize::MAX {
+            return;
+        }
+        for &(ptype, ch_off, dst) in &ch_plan {
+            let rp = base + ch_off;
             match dst {
                 Dst::Ignore => {}
                 Dst::Alpha => {
-                    for x in 0..w {
-                        let v = if ptype == 1 {
-                            f16_to_f32(u16::from_le_bytes(bytes[rp + x * 2..rp + x * 2 + 2].try_into().unwrap()))
-                        } else {
-                            f32::from_le_bytes(bytes[rp + x * 4..rp + x * 4 + 4].try_into().unwrap())
-                        };
-                        alpha[row_base + x] = v;
+                    if ptype == 1 {
+                        for x in 0..w {
+                            a_row[x] = f16_to_f32(u16::from_le_bytes([bytes[rp + x * 2], bytes[rp + x * 2 + 1]]));
+                        }
+                    } else {
+                        for x in 0..w {
+                            a_row[x] = f32::from_le_bytes(bytes[rp + x * 4..rp + x * 4 + 4].try_into().unwrap());
+                        }
                     }
                 }
                 Dst::Beauty(c) => {
-                    for x in 0..w {
-                        let v = if ptype == 1 {
-                            f16_to_f32(u16::from_le_bytes(bytes[rp + x * 2..rp + x * 2 + 2].try_into().unwrap()))
-                        } else {
-                            f32::from_le_bytes(bytes[rp + x * 4..rp + x * 4 + 4].try_into().unwrap())
-                        };
-                        let px = &mut beauty[row_base + x];
-                        if c == 0 { px.x = v; } else if c == 1 { px.y = v; } else { px.z = v; }
+                    if ptype == 1 {
+                        for x in 0..w {
+                            let v = f16_to_f32(u16::from_le_bytes([bytes[rp + x * 2], bytes[rp + x * 2 + 1]]));
+                            if c == 0 { b_row[x].x = v; } else if c == 1 { b_row[x].y = v; } else { b_row[x].z = v; }
+                        }
+                    } else {
+                        for x in 0..w {
+                            let v = f32::from_le_bytes(bytes[rp + x * 4..rp + x * 4 + 4].try_into().unwrap());
+                            if c == 0 { b_row[x].x = v; } else if c == 1 { b_row[x].y = v; } else { b_row[x].z = v; }
+                        }
                     }
                 }
                 Dst::Group(g, c) => {
-                    let gbuf = &mut groups[g];
-                    for x in 0..w {
-                        let v = if ptype == 1 {
-                            f16_to_f32(u16::from_le_bytes(bytes[rp + x * 2..rp + x * 2 + 2].try_into().unwrap()))
-                        } else {
-                            f32::from_le_bytes(bytes[rp + x * 4..rp + x * 4 + 4].try_into().unwrap())
-                        };
-                        let px = &mut gbuf[row_base + x];
-                        if c == 0 { px.x = v; } else if c == 1 { px.y = v; } else { px.z = v; }
+                    let gr = &mut g_rows[g];
+                    if ptype == 1 {
+                        for x in 0..w {
+                            let v = f16_to_f32(u16::from_le_bytes([bytes[rp + x * 2], bytes[rp + x * 2 + 1]]));
+                            if c == 0 { gr[x].x = v; } else if c == 1 { gr[x].y = v; } else { gr[x].z = v; }
+                        }
+                    } else {
+                        for x in 0..w {
+                            let v = f32::from_le_bytes(bytes[rp + x * 4..rp + x * 4 + 4].try_into().unwrap());
+                            if c == 0 { gr[x].x = v; } else if c == 1 { gr[x].y = v; } else { gr[x].z = v; }
+                        }
                     }
                 }
             }
-            rp += span;
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let n_threads = std::thread::available_parallelism()
+            .map(|t| t.get())
+            .unwrap_or(4)
+            .clamp(1, 16);
+        let rows_per = (h + n_threads - 1) / n_threads;
+        if h >= 32 && n_threads > 1 {
+            let mut g_iters: Vec<_> = groups.iter_mut().map(|g| g.chunks_mut(rows_per * w)).collect();
+            std::thread::scope(|scope| {
+                for (ci, (b_chunk, a_chunk)) in beauty.chunks_mut(rows_per * w).zip(alpha.chunks_mut(rows_per * w)).enumerate() {
+                    let y0 = ci * rows_per;
+                    let mut g_chunks: Vec<&mut [Vec3]> = g_iters.iter_mut().filter_map(|it| it.next()).collect();
+                    let decode_ref = &decode_row;
+                    scope.spawn(move || {
+                        let local_rows = b_chunk.len() / w;
+                        let mut g_row_iters: Vec<_> = g_chunks.iter_mut().map(|gc| gc.chunks_exact_mut(w)).collect();
+                        for (dy, (b_row, a_row)) in b_chunk.chunks_exact_mut(w).zip(a_chunk.chunks_exact_mut(w)).enumerate() {
+                            if dy >= local_rows { break; }
+                            let mut g_rows: Vec<&mut [Vec3]> = g_row_iters.iter_mut().filter_map(|it| it.next()).collect();
+                            decode_ref(y0 + dy, b_row, a_row, &mut g_rows);
+                        }
+                    });
+                }
+            });
+        } else {
+            let mut g_row_iters: Vec<_> = groups.iter_mut().map(|g| g.chunks_exact_mut(w)).collect();
+            for (y, (b_row, a_row)) in beauty.chunks_exact_mut(w).zip(alpha.chunks_exact_mut(w)).enumerate() {
+                let mut g_rows: Vec<&mut [Vec3]> = g_row_iters.iter_mut().filter_map(|it| it.next()).collect();
+                decode_row(y, b_row, a_row, &mut g_rows);
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut g_row_iters: Vec<_> = groups.iter_mut().map(|g| g.chunks_exact_mut(w)).collect();
+        for (y, (b_row, a_row)) in beauty.chunks_exact_mut(w).zip(alpha.chunks_exact_mut(w)).enumerate() {
+            let mut g_rows: Vec<&mut [Vec3]> = g_row_iters.iter_mut().filter_map(|it| it.next()).collect();
+            decode_row(y, b_row, a_row, &mut g_rows);
         }
     }
 
@@ -1509,7 +1630,7 @@ pub fn decode_openexr_light_groups(bytes: &[u8]) -> Result<ExrLightGroups, Strin
 }
 
 /// Zero-retrace studio relighting from decoded OpenEXR additive Light Groups:
-/// combines `sum_g (L_g * gain_g * tint_g)` in linear HDR, then tonemaps to sRGB RGBA8.
+/// combines `sum_g (L_g * gain_g * tint_g)` in parallel linear HDR, then tonemaps to sRGB RGBA8.
 pub fn relight_openexr(
     exr: &ExrLightGroups,
     rules: &[RelightRule],
@@ -1524,6 +1645,7 @@ pub fn relight_openexr(
     if exr.groups.is_empty() {
         combined.copy_from_slice(&exr.beauty);
     } else {
+        let mut active: Vec<(usize, Vec3)> = Vec::new();
         for (gi, gname) in exr.group_names.iter().enumerate() {
             if let Some(s) = solo {
                 if gname != s {
@@ -1542,16 +1664,62 @@ pub fn relight_openexr(
             if scale.x.abs() < 1e-7 && scale.y.abs() < 1e-7 && scale.z.abs() < 1e-7 {
                 continue;
             }
-            let gbuf = &exr.groups[gi];
-            for i in 0..n {
-                combined[i] += gbuf[i] * scale;
+            active.push((gi, scale));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let n_threads = std::thread::available_parallelism()
+                .map(|t| t.get())
+                .unwrap_or(4)
+                .clamp(1, 16);
+            if n >= 16_384 && n_threads > 1 && !active.is_empty() {
+                let chunk_len = (n + n_threads - 1) / n_threads;
+                let active_ref = &active;
+                let groups_ref = &exr.groups;
+                std::thread::scope(|scope| {
+                    for (ci, out_chunk) in combined.chunks_mut(chunk_len).enumerate() {
+                        let base = ci * chunk_len;
+                        scope.spawn(move || {
+                            for (i, dst) in out_chunk.iter_mut().enumerate() {
+                                let idx = base + i;
+                                let mut acc = Vec3::ZERO;
+                                for &(gi, sc) in active_ref {
+                                    acc += groups_ref[gi][idx] * sc;
+                                }
+                                *dst = acc;
+                            }
+                        });
+                    }
+                });
+            } else {
+                for &(gi, sc) in &active {
+                    let gbuf = &exr.groups[gi];
+                    for i in 0..n {
+                        combined[i] += gbuf[i] * sc;
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            for &(gi, sc) in &active {
+                let gbuf = &exr.groups[gi];
+                for i in 0..n {
+                    combined[i] += gbuf[i] * sc;
+                }
             }
         }
     }
-    let mut tmp = RenderBuffers::new(exr.width, exr.height, 0);
-    tmp.beauty = combined.clone();
-    tmp.alpha = exr.alpha.clone();
-    let rgba8 = resolve_to_rgba8(&tmp, tm, exposure_ev, false, transparent_bg);
+    let rgba8 = resolve_linear_to_rgba8(
+        exr.width,
+        exr.height,
+        &combined,
+        &exr.alpha,
+        tm,
+        exposure_ev,
+        transparent_bg,
+    );
     (combined, rgba8)
 }
 
@@ -1723,5 +1891,14 @@ mod tests {
         assert!((p.x - 0.85).abs() < 2e-3 && (p.y - 0.65).abs() < 2e-3 && (p.z - 0.45).abs() < 2e-3, "got {p:?}");
         let (lin_solo, _) = relight_openexr(&dec, &[], Some("rim"), &[], 0.0, ToneMapper::Agx, false);
         assert!((lin_solo[0].z - 0.5).abs() < 2e-3 && (lin_solo[0].x - 0.1).abs() < 2e-3);
+
+        // Compact relight EXR skips Cryptomatte/Z/albedo/normal and roundtrips identically
+        let compact = encode_openexr_relight(&buf, &sc);
+        assert!(compact.len() < exr_bytes.len() / 2, "compact EXR should be <50% size ({} vs {})", compact.len(), exr_bytes.len());
+        let dec_c = decode_openexr_light_groups(&compact).expect("decode compact relight EXR");
+        assert_eq!(dec_c.group_names, dec.group_names);
+        let (lin_c, rgba_c) = relight_openexr(&dec_c, &rules, None, &[], 0.0, ToneMapper::Agx, false);
+        assert_eq!(lin_c, lin);
+        assert_eq!(rgba_c, rgba);
     }
 }

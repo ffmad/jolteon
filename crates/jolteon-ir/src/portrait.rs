@@ -411,16 +411,35 @@ pub fn bake_facial_skin_maps(
         }
     }
 
-    // Build reusable high-frequency tileable skin pore height field (256x256 seamless lookup)
+    // Build reusable high-frequency tileable skin pore height field (256x256 seamless lookup) in parallel
+    let n_threads = std::thread::available_parallelism()
+        .map(|t| t.get())
+        .unwrap_or(4)
+        .clamp(1, 16);
     let tile_n = 256u32;
     let mut pore_tile_h = vec![0.5f32; (tile_n * tile_n) as usize];
-    for ty in 0..tile_n {
-        let tv = (ty as f32 + 0.5) / tile_n as f32;
-        for tx in 0..tile_n {
-            let tu = (tx as f32 + 0.5) / tile_n as f32;
-            pore_tile_h[(ty * tile_n + tx) as usize] = skin_micro_height(tu, tv, 14, 28, 0.28, seed ^ 0x4242);
-        }
+    {
+        let tile_rows_per = (tile_n as usize + n_threads - 1) / n_threads;
+        std::thread::scope(|scope| {
+            for (ci, chunk) in pore_tile_h.chunks_mut(tile_rows_per * tile_n as usize).enumerate() {
+                let y0 = ci * tile_rows_per;
+                scope.spawn(move || {
+                    let rows = chunk.len() / tile_n as usize;
+                    for dy in 0..rows {
+                        let ty = (y0 + dy) as u32;
+                        let tv = (ty as f32 + 0.5) / tile_n as f32;
+                        let row_off = dy * tile_n as usize;
+                        for tx in 0..tile_n {
+                            let tu = (tx as f32 + 0.5) / tile_n as f32;
+                            chunk[row_off + tx as usize] =
+                                skin_micro_height(tu, tv, 14, 28, 0.28, seed ^ 0x4242);
+                        }
+                    }
+                });
+            }
+        });
     }
+    let pore_tile_ref = &pore_tile_h;
     let sample_pore = |u: f32, v: f32| -> f32 {
         let su = (u * pore_tile).rem_euclid(1.0) * tile_n as f32;
         let sv = (v * pore_tile).rem_euclid(1.0) * tile_n as f32;
@@ -430,10 +449,10 @@ pub fn bake_facial_skin_maps(
         let y1 = (y0 + 1) % tile_n;
         let fx = su - su.floor();
         let fy = sv - sv.floor();
-        let h00 = pore_tile_h[(y0 * tile_n + x0) as usize];
-        let h10 = pore_tile_h[(y0 * tile_n + x1) as usize];
-        let h01 = pore_tile_h[(y1 * tile_n + x0) as usize];
-        let h11 = pore_tile_h[(y1 * tile_n + x1) as usize];
+        let h00 = pore_tile_ref[(y0 * tile_n + x0) as usize];
+        let h10 = pore_tile_ref[(y0 * tile_n + x1) as usize];
+        let h01 = pore_tile_ref[(y1 * tile_n + x0) as usize];
+        let h11 = pore_tile_ref[(y1 * tile_n + x1) as usize];
         (h00 + (h10 - h00) * fx) * (1.0 - fy) + (h01 + (h11 - h01) * fx) * fy
     };
 
@@ -460,210 +479,297 @@ pub fn bake_facial_skin_maps(
     let mut height_scalar = vec![0.5f32; total];
     let mut disp_height_scalar = vec![0.5f32; total];
 
-    for py in 0..n {
-        let v = (py as f32 + 0.5) / nf;
-        for px in 0..n {
-            let u = (px as f32 + 0.5) / nf;
-            let idx = (py * n + px) as usize;
-            let mut col = base_v;
-            let mut rough = 0.48f32;
-            let mut pore_h = 0.5f32;
-            let mut disp_h = 0.5f32;
+    let rows_per = (n as usize + n_threads - 1) / n_threads;
+    let nu = n as usize;
+    {
+        let cov_ref = &cov;
+        let pos_ref = &pos_map;
+        let nrm_ref = &nrm_map;
+        let sample_pore_ref = &sample_pore;
+        std::thread::scope(|scope| {
+            let alb_chunks = albedo_px.chunks_mut(rows_per * nu * 4);
+            let mr_chunks = mr_px.chunks_mut(rows_per * nu * 4);
+            let h_chunks = height_scalar.chunks_mut(rows_per * nu);
+            let dh_chunks = disp_height_scalar.chunks_mut(rows_per * nu);
+            for (ci, (((alb_c, mr_c), h_c), dh_c)) in
+                alb_chunks.zip(mr_chunks).zip(h_chunks).zip(dh_chunks).enumerate()
+            {
+                let y_start = ci * rows_per;
+                scope.spawn(move || {
+                    let local_rows = h_c.len() / nu;
+                    for dy in 0..local_rows {
+                        let py = (y_start + dy) as u32;
+                        let v = (py as f32 + 0.5) / nf;
+                        let local_row = dy * nu;
+                        let global_row = (y_start + dy) * nu;
+                        for px in 0..n {
+                            let u = (px as f32 + 0.5) / nf;
+                            let lidx = local_row + px as usize;
+                            let gidx = global_row + px as usize;
+                            let mut col = base_v;
+                            let mut rough = 0.48f32;
+                            let mut pore_h = 0.5f32;
+                            let mut disp_h = 0.5f32;
 
-            if cov[idx] != 0 {
-                let wp = pos_map[idx];
-                let wn = nrm_map[idx];
-                let rel = wp - eye_mid;
-                let lx = rel.dot(side_l) / ipd;
-                let ly = rel.dot(fwd) / ipd;
-                let lz = rel.dot(up) / ipd;
+                            if cov_ref[gidx] != 0 {
+                                let wp = pos_ref[gidx];
+                                let wn = nrm_ref[gidx];
+                                let rel = wp - eye_mid;
+                                let lx = rel.dot(side_l) / ipd;
+                                let ly = rel.dot(fwd) / ipd;
+                                let lz = rel.dot(up) / ipd;
 
-                // 1. Subtle 3D dermal melanin/hemoglobin mottle + micro-freckling
-                let mottle_macro = fbm3(wp * 16.0, 3, seed) - 0.5;
-                let mottle_med = fbm3(wp * 55.0, 3, seed ^ 0x1337) - 0.5;
-                let mottle_fine = fbm3(wp * 145.0, 2, seed ^ 0xBEEF) - 0.5;
-                col = Vec3::new(
-                    (col.x * (1.0 + 0.08 * mottle_macro + 0.05 * mottle_med + 0.03 * mottle_fine)).clamp(0.02, 0.98),
-                    (col.y * (1.0 + 0.11 * mottle_macro - 0.04 * mottle_med + 0.03 * mottle_fine)).clamp(0.02, 0.98),
-                    (col.z * (1.0 + 0.10 * mottle_macro - 0.06 * mottle_med + 0.02 * mottle_fine)).clamp(0.02, 0.98),
-                );
+                                // 1. Subtle 3D dermal melanin/hemoglobin mottle + micro-freckling
+                                let mottle_macro = fbm3(wp * 16.0, 3, seed) - 0.5;
+                                let mottle_med = fbm3(wp * 55.0, 3, seed ^ 0x1337) - 0.5;
+                                let mottle_fine = fbm3(wp * 145.0, 2, seed ^ 0xBEEF) - 0.5;
+                                col = Vec3::new(
+                                    (col.x * (1.0 + 0.08 * mottle_macro + 0.05 * mottle_med + 0.03 * mottle_fine)).clamp(0.02, 0.98),
+                                    (col.y * (1.0 + 0.11 * mottle_macro - 0.04 * mottle_med + 0.03 * mottle_fine)).clamp(0.02, 0.98),
+                                    (col.z * (1.0 + 0.10 * mottle_macro - 0.06 * mottle_med + 0.02 * mottle_fine)).clamp(0.02, 0.98),
+                                );
 
-                // 2. Anatomical facial zones (all scaled by IPD)
-                let front_mask = smoothstep(-0.35, 0.15, ly);
+                                // 2. Anatomical facial zones (all scaled by IPD)
+                                let front_mask = smoothstep(-0.35, 0.15, ly);
 
-                // Cheekbone / malar blush
-                let cheek_d = (((lx.abs() - 0.62) / 0.34).powi(2) + ((lz + 0.36) / 0.28).powi(2)).sqrt();
-                let cheek_blush = (1.0 - smoothstep(0.2, 1.0, cheek_d)) * front_mask;
+                                // Cheekbone / malar blush
+                                let cheek_d = (((lx.abs() - 0.62) / 0.34).powi(2) + ((lz + 0.36) / 0.28).powi(2)).sqrt();
+                                let cheek_blush = (1.0 - smoothstep(0.2, 1.0, cheek_d)) * front_mask;
 
-                // Nose tip & bridge warmth + T-zone oiliness
-                let nose_tip_d = ((lx / 0.24).powi(2) + ((lz + 0.44) / 0.18).powi(2)).sqrt();
-                let nose_tip = (1.0 - smoothstep(0.15, 1.0, nose_tip_d)) * smoothstep(0.28, 0.62, ly);
-                let nose_bridge_d = ((lx / 0.14).powi(2) + ((lz + 0.16) / 0.30).powi(2)).sqrt();
-                let nose_bridge = (1.0 - smoothstep(0.2, 1.0, nose_bridge_d)) * smoothstep(0.15, 0.45, ly);
+                                // Nose tip & bridge warmth + T-zone oiliness
+                                let nose_tip_d = ((lx / 0.24).powi(2) + ((lz + 0.44) / 0.18).powi(2)).sqrt();
+                                let nose_tip = (1.0 - smoothstep(0.15, 1.0, nose_tip_d)) * smoothstep(0.28, 0.62, ly);
+                                let nose_bridge_d = ((lx / 0.14).powi(2) + ((lz + 0.16) / 0.30).powi(2)).sqrt();
+                                let nose_bridge = (1.0 - smoothstep(0.2, 1.0, nose_bridge_d)) * smoothstep(0.15, 0.45, ly);
 
-                // Ear capillary warmth
-                let ear_mask = smoothstep(1.08, 1.25, lx.abs())
-                    * (1.0 - smoothstep(0.35, 0.62, (lz + 0.18).abs()))
-                    * (1.0 - smoothstep(0.45, 0.95, (ly + 0.95).abs()));
+                                // Ear capillary warmth
+                                let ear_mask = smoothstep(1.08, 1.25, lx.abs())
+                                    * (1.0 - smoothstep(0.35, 0.62, (lz + 0.18).abs()))
+                                    * (1.0 - smoothstep(0.45, 0.95, (ly + 0.95).abs()));
 
-                // Lips (upper + lower vermilion contour with Cupid's bow modulation!)
-                let bow = 0.035 * (1.0 - (lx / 0.12).powi(2)).max(0.0) * smoothstep(-1.02, -0.92, lz);
-                let lip_x = lx / 0.39;
-                let lip_z = (lz + 1.00 - bow) / (0.145 * (1.0 - 0.52 * (lip_x * lip_x).min(1.0)));
-                let lip_d = (lip_x * lip_x + lip_z * lip_z).sqrt();
-                let lip_mask = (1.0 - smoothstep(0.62, 1.04, lip_d)) * smoothstep(0.05, 0.35, ly);
-                // Lip parting crease darker line
-                let lip_crease = (1.0 - smoothstep(0.0, 0.042, (lz + 1.01).abs()))
-                    * (1.0 - smoothstep(0.26, 0.40, lx.abs()))
-                    * smoothstep(0.05, 0.30, ly);
+                                // Lips (upper + lower vermilion contour with Cupid's bow modulation!)
+                                let bow = 0.035 * (1.0 - (lx / 0.12).powi(2)).max(0.0) * smoothstep(-1.02, -0.92, lz);
+                                let lip_x = lx / 0.39;
+                                let lip_z = (lz + 1.00 - bow) / (0.145 * (1.0 - 0.52 * (lip_x * lip_x).min(1.0)));
+                                let lip_d = (lip_x * lip_x + lip_z * lip_z).sqrt();
+                                let lip_mask = (1.0 - smoothstep(0.62, 1.04, lip_d)) * smoothstep(0.05, 0.35, ly);
+                                // Lip parting crease darker line
+                                let lip_crease = (1.0 - smoothstep(0.0, 0.042, (lz + 1.01).abs()))
+                                    * (1.0 - smoothstep(0.26, 0.40, lx.abs()))
+                                    * smoothstep(0.05, 0.30, ly);
 
-                // Eye sockets / eyelid crease / tear trough
-                let d_le = ((lx - 0.50).powi(2) + (lz * 1.35).powi(2)).sqrt();
-                let d_re = ((lx + 0.50).powi(2) + (lz * 1.35).powi(2)).sqrt();
-                let d_eye = d_le.min(d_re);
-                let orbit_shadow = (1.0 - smoothstep(0.14, 0.35, d_eye)) * smoothstep(-0.12, 0.18, ly);
-                // Tight eyelid rim mask (zero out geometric displacement near eyelids so cornea never clips!)
-                let eyelid_safe_mask = smoothstep(0.19, 0.34, d_eye);
+                                // Eye sockets / eyelid crease / tear trough
+                                let d_le = ((lx - 0.50).powi(2) + (lz * 1.35).powi(2)).sqrt();
+                                let d_re = ((lx + 0.50).powi(2) + (lz * 1.35).powi(2)).sqrt();
+                                let d_eye = d_le.min(d_re);
+                                let orbit_shadow = (1.0 - smoothstep(0.14, 0.35, d_eye)) * smoothstep(-0.12, 0.18, ly);
+                                // Tight eyelid rim mask (zero out geometric displacement near eyelids so cornea never clips!)
+                                let eyelid_safe_mask = smoothstep(0.19, 0.34, d_eye);
 
-                // Subtle brow-ridge warmth / under-brow depth
-                let brow_d = (((lx.abs() - 0.50) / 0.36).powi(2) + ((lz - 0.26) / 0.11).powi(2)).sqrt();
-                let brow_shade = (1.0 - smoothstep(0.25, 1.0, brow_d)) * front_mask;
+                                // Subtle brow-ridge warmth / under-brow depth
+                                let brow_d = (((lx.abs() - 0.50) / 0.36).powi(2) + ((lz - 0.26) / 0.11).powi(2)).sqrt();
+                                let brow_shade = (1.0 - smoothstep(0.25, 1.0, brow_d)) * front_mask;
 
-                // Nostril cavities (downward-facing normal under nose base)
-                let nostril_mask = (1.0 - smoothstep(0.08, 0.22, lx.abs()))
-                    * (1.0 - smoothstep(0.0, 0.13, (lz + 0.55).abs()))
-                    * smoothstep(0.15, 0.48, ly)
-                    * smoothstep(-0.15, -0.68, wn.dot(up));
+                                // Nostril cavities (downward-facing normal under nose base)
+                                let nostril_mask = (1.0 - smoothstep(0.08, 0.22, lx.abs()))
+                                    * (1.0 - smoothstep(0.0, 0.13, (lz + 0.55).abs()))
+                                    * smoothstep(0.15, 0.48, ly)
+                                    * smoothstep(-0.15, -0.68, wn.dot(up));
 
-                // Forehead T-zone sheen
-                let forehead_t = (1.0 - smoothstep(0.15, 0.72, ((lx / 0.58).powi(2) + ((lz - 0.58) / 0.34).powi(2)).sqrt()))
-                    * front_mask;
+                                // Forehead T-zone sheen
+                                let forehead_t = (1.0 - smoothstep(0.15, 0.72, ((lx / 0.58).powi(2) + ((lz - 0.58) / 0.34).powi(2)).sqrt()))
+                                    * front_mask;
 
-                // Apply anatomical color blends
-                col = col.lerp(blush_v, (0.34 * cheek_blush + 0.32 * nose_tip + 0.24 * ear_mask).clamp(0.0, 0.52));
-                col = col.lerp(cool_orbit_v, (0.34 * orbit_shadow).clamp(0.0, 0.40));
-                col = col.lerp(brow_tint_v, (0.22 * brow_shade).clamp(0.0, 0.26));
-                col = col.lerp(lip_v, (0.76 * lip_mask).clamp(0.0, 0.82));
-                col = col * (1.0 - 0.38 * lip_crease - 0.55 * nostril_mask);
+                                // Apply anatomical color blends
+                                col = col.lerp(blush_v, (0.34 * cheek_blush + 0.32 * nose_tip + 0.24 * ear_mask).clamp(0.0, 0.52));
+                                col = col.lerp(cool_orbit_v, (0.34 * orbit_shadow).clamp(0.0, 0.40));
+                                col = col.lerp(brow_tint_v, (0.22 * brow_shade).clamp(0.0, 0.26));
+                                col = col.lerp(lip_v, (0.76 * lip_mask).clamp(0.0, 0.82));
+                                col = col * (1.0 - 0.38 * lip_crease - 0.55 * nostril_mask);
 
-                // 3. Multi-zone skin pores, fine under-eye/forehead lines, and subtle lip texture
-                let raw_pore = sample_pore(u, v);
-                // Natural sub-millimeter skin pores (stronger on nose/cheeks, delicate on forehead/eyelids)
-                let pore_zone_amp = (0.45 + 0.42 * nose_tip + 0.28 * cheek_blush + 0.20 * forehead_t)
-                    * (1.0 - 0.72 * lip_mask)
-                    * (0.28 + 0.72 * eyelid_safe_mask);
-                let lip_lines = ((lx * 135.0 + mottle_med * 3.5).sin() * 0.5 + 0.5) * 0.045 * lip_mask;
-                let forehead_lines = ((lz * 54.0 + mottle_macro * 2.0).sin() * 0.5 + 0.5) * 0.04 * forehead_t;
-                pore_h = (0.5 + (raw_pore - 0.5) * pore_zone_amp - lip_lines - forehead_lines).clamp(0.0, 1.0);
-                // Geometric displacement height zeroes out smoothly near eyelids and lips
-                let disp_mask = eyelid_safe_mask * (1.0 - lip_mask) * smoothstep(-1.7, -1.2, lz);
-                disp_h = 0.5 + (pore_h - 0.5) * disp_mask;
+                                // 3. Multi-zone skin pores, fine under-eye/forehead lines, and subtle lip texture
+                                let raw_pore = sample_pore_ref(u, v);
+                                // Natural sub-millimeter skin pores (stronger on nose/cheeks, delicate on forehead/eyelids)
+                                let pore_zone_amp = (0.45 + 0.42 * nose_tip + 0.28 * cheek_blush + 0.20 * forehead_t)
+                                    * (1.0 - 0.72 * lip_mask)
+                                    * (0.28 + 0.72 * eyelid_safe_mask);
+                                let lip_lines = ((lx * 135.0 + mottle_med * 3.5).sin() * 0.5 + 0.5) * 0.045 * lip_mask;
+                                let forehead_lines = ((lz * 54.0 + mottle_macro * 2.0).sin() * 0.5 + 0.5) * 0.04 * forehead_t;
+                                pore_h = (0.5 + (raw_pore - 0.5) * pore_zone_amp - lip_lines - forehead_lines).clamp(0.0, 1.0);
+                                // Geometric displacement height zeroes out smoothly near eyelids and lips
+                                let disp_mask = eyelid_safe_mask * (1.0 - lip_mask) * smoothstep(-1.7, -1.2, lz);
+                                disp_h = 0.5 + (pore_h - 0.5) * disp_mask;
 
-                // Very subtle pore-cavity micro-occlusion (skip lips so vermilion stays smooth!) & fine freckles
-                let pore_ao = 1.0 - (0.52 - pore_h).clamp(0.0, 0.35) * 0.12 * (1.0 - lip_mask);
-                let freckle_n = fbm3(wp * 210.0, 2, seed ^ 0xF1E4);
-                let freckle = smoothstep(0.73, 0.85, freckle_n) * (cheek_blush + nose_bridge) * 0.14;
-                col = col * (pore_ao * (1.0 - freckle));
+                                // Very subtle pore-cavity micro-occlusion (skip lips so vermilion stays smooth!) & fine freckles
+                                let pore_ao = 1.0 - (0.52 - pore_h).clamp(0.0, 0.35) * 0.12 * (1.0 - lip_mask);
+                                let freckle_n = fbm3(wp * 210.0, 2, seed ^ 0xF1E4);
+                                let freckle = smoothstep(0.73, 0.85, freckle_n) * (cheek_blush + nose_bridge) * 0.14;
+                                col = col * (pore_ao * (1.0 - freckle));
 
-                // 4. Anatomical roughness map (oilier T-zone & moist lips, drier matte cheeks/neck)
-                let t_oil = (0.90 * nose_tip + 0.68 * nose_bridge + 0.50 * forehead_t + 0.40 * cheek_blush).clamp(0.0, 1.0);
-                let pore_rough_bump = (0.52 - pore_h).clamp(0.0, 0.35) * 0.22 * (1.0 - lip_mask);
-                rough = (0.48 - 0.15 * t_oil - 0.24 * lip_mask + pore_rough_bump).clamp(0.20, 0.64);
-            }
+                                // 4. Anatomical roughness map (oilier T-zone & moist lips, drier matte cheeks/neck)
+                                let t_oil = (0.90 * nose_tip + 0.68 * nose_bridge + 0.50 * forehead_t + 0.40 * cheek_blush).clamp(0.0, 1.0);
+                                let pore_rough_bump = (0.52 - pore_h).clamp(0.0, 0.35) * 0.22 * (1.0 - lip_mask);
+                                rough = (0.48 - 0.15 * t_oil - 0.24 * lip_mask + pore_rough_bump).clamp(0.20, 0.64);
+                            }
 
-            let o = idx * 4;
-            albedo_px[o] = (linear_to_srgb(col.x.clamp(0.0, 1.0)) * 255.0).round() as u8;
-            albedo_px[o + 1] = (linear_to_srgb(col.y.clamp(0.0, 1.0)) * 255.0).round() as u8;
-            albedo_px[o + 2] = (linear_to_srgb(col.z.clamp(0.0, 1.0)) * 255.0).round() as u8;
-            albedo_px[o + 3] = 255;
+                            let lo = lidx * 4;
+                            alb_c[lo] = (linear_to_srgb(col.x.clamp(0.0, 1.0)) * 255.0).round() as u8;
+                            alb_c[lo + 1] = (linear_to_srgb(col.y.clamp(0.0, 1.0)) * 255.0).round() as u8;
+                            alb_c[lo + 2] = (linear_to_srgb(col.z.clamp(0.0, 1.0)) * 255.0).round() as u8;
+                            alb_c[lo + 3] = 255;
 
-            mr_px[o] = 255;
-            mr_px[o + 1] = (rough * 255.0).round().clamp(0.0, 255.0) as u8;
-            mr_px[o + 2] = 0;
-            mr_px[o + 3] = 255;
+                            mr_c[lo] = 255;
+                            mr_c[lo + 1] = (rough * 255.0).round().clamp(0.0, 255.0) as u8;
+                            mr_c[lo + 2] = 0;
+                            mr_c[lo + 3] = 255;
 
-            height_scalar[idx] = pore_h;
-            disp_height_scalar[idx] = disp_h;
-        }
-    }
-
-    // 4-pixel UV island margin dilation so bilinear/mipmap filtering never bleeds background seams
-    for _pass in 0..4 {
-        let prev_cov = cov.clone();
-        let prev_alb = albedo_px.clone();
-        let prev_mr = mr_px.clone();
-        let prev_h = height_scalar.clone();
-        let prev_dh = disp_height_scalar.clone();
-        for py in 0..n {
-            for px in 0..n {
-                let idx = (py * n + px) as usize;
-                if prev_cov[idx] != 0 {
-                    continue;
-                }
-                let mut cnt = 0u32;
-                let mut ar = 0u32;
-                let mut ag = 0u32;
-                let mut ab = 0u32;
-                let mut mr_g = 0u32;
-                let mut hs = 0.0f32;
-                let mut dhs = 0.0f32;
-                for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
-                    let nx = px as i32 + dx;
-                    let ny = py as i32 + dy;
-                    if nx >= 0 && nx < n as i32 && ny >= 0 && ny < n as i32 {
-                        let ni = (ny as u32 * n + nx as u32) as usize;
-                        if prev_cov[ni] != 0 {
-                            let no = ni * 4;
-                            ar += prev_alb[no] as u32;
-                            ag += prev_alb[no + 1] as u32;
-                            ab += prev_alb[no + 2] as u32;
-                            mr_g += prev_mr[no + 1] as u32;
-                            hs += prev_h[ni];
-                            dhs += prev_dh[ni];
-                            cnt += 1;
+                            h_c[lidx] = pore_h;
+                            dh_c[lidx] = disp_h;
                         }
                     }
-                }
-                if cnt > 0 {
-                    let o = idx * 4;
-                    albedo_px[o] = (ar / cnt) as u8;
-                    albedo_px[o + 1] = (ag / cnt) as u8;
-                    albedo_px[o + 2] = (ab / cnt) as u8;
-                    mr_px[o + 1] = (mr_g / cnt) as u8;
-                    height_scalar[idx] = hs / cnt as f32;
-                    disp_height_scalar[idx] = dhs / cnt as f32;
-                    cov[idx] = 1;
-                }
+                });
             }
-        }
+        });
     }
 
-    // Derive crisp tangent-space OpenGL normal map & float32 displacement map from the baked height field
+    // 4-pixel UV island margin dilation (parallel double-buffered, bit-exact with serial dilation)
+    let mut next_cov = vec![0u8; total];
+    let mut next_alb = vec![0u8; total * 4];
+    let mut next_mr = vec![0u8; total * 4];
+    let mut next_h = vec![0.0f32; total];
+    let mut next_dh = vec![0.0f32; total];
+    for _pass in 0..4 {
+        let prev_cov = &cov;
+        let prev_alb = &albedo_px;
+        let prev_mr = &mr_px;
+        let prev_h = &height_scalar;
+        let prev_dh = &disp_height_scalar;
+        std::thread::scope(|scope| {
+            let c_chunks = next_cov.chunks_mut(rows_per * nu);
+            let a_chunks = next_alb.chunks_mut(rows_per * nu * 4);
+            let m_chunks = next_mr.chunks_mut(rows_per * nu * 4);
+            let h_chunks = next_h.chunks_mut(rows_per * nu);
+            let dh_chunks = next_dh.chunks_mut(rows_per * nu);
+            for (ci, ((((nc, na), nm), nh), ndh)) in
+                c_chunks.zip(a_chunks).zip(m_chunks).zip(h_chunks).zip(dh_chunks).enumerate()
+            {
+                let y_start = ci * rows_per;
+                scope.spawn(move || {
+                    let local_rows = nc.len() / nu;
+                    for dy in 0..local_rows {
+                        let py = (y_start + dy) as i32;
+                        let lrow = dy * nu;
+                        let grow = (y_start + dy) * nu;
+                        for px in 0..n as i32 {
+                            let lidx = lrow + px as usize;
+                            let gidx = grow + px as usize;
+                            let lo = lidx * 4;
+                            let go = gidx * 4;
+                            if prev_cov[gidx] != 0 {
+                                nc[lidx] = prev_cov[gidx];
+                                na[lo..lo + 4].copy_from_slice(&prev_alb[go..go + 4]);
+                                nm[lo..lo + 4].copy_from_slice(&prev_mr[go..go + 4]);
+                                nh[lidx] = prev_h[gidx];
+                                ndh[lidx] = prev_dh[gidx];
+                                continue;
+                            }
+                            let mut cnt = 0u32;
+                            let mut ar = 0u32;
+                            let mut ag = 0u32;
+                            let mut ab = 0u32;
+                            let mut mr_g = 0u32;
+                            let mut hs = 0.0f32;
+                            let mut dhs = 0.0f32;
+                            for (dx, ddy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                                let nx = px + dx;
+                                let ny = py + ddy;
+                                if nx >= 0 && nx < n as i32 && ny >= 0 && ny < n as i32 {
+                                    let ni = (ny as u32 * n + nx as u32) as usize;
+                                    if prev_cov[ni] != 0 {
+                                        let no = ni * 4;
+                                        ar += prev_alb[no] as u32;
+                                        ag += prev_alb[no + 1] as u32;
+                                        ab += prev_alb[no + 2] as u32;
+                                        mr_g += prev_mr[no + 1] as u32;
+                                        hs += prev_h[ni];
+                                        dhs += prev_dh[ni];
+                                        cnt += 1;
+                                    }
+                                }
+                            }
+                            if cnt > 0 {
+                                na[lo] = (ar / cnt) as u8;
+                                na[lo + 1] = (ag / cnt) as u8;
+                                na[lo + 2] = (ab / cnt) as u8;
+                                na[lo + 3] = 255;
+                                nm[lo] = 255;
+                                nm[lo + 1] = (mr_g / cnt) as u8;
+                                nm[lo + 2] = 0;
+                                nm[lo + 3] = 255;
+                                nh[lidx] = hs / cnt as f32;
+                                ndh[lidx] = dhs / cnt as f32;
+                                nc[lidx] = 1;
+                            } else {
+                                nc[lidx] = 0;
+                                na[lo..lo + 4].copy_from_slice(&prev_alb[go..go + 4]);
+                                nm[lo..lo + 4].copy_from_slice(&prev_mr[go..go + 4]);
+                                nh[lidx] = prev_h[gidx];
+                                ndh[lidx] = prev_dh[gidx];
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        std::mem::swap(&mut cov, &mut next_cov);
+        std::mem::swap(&mut albedo_px, &mut next_alb);
+        std::mem::swap(&mut mr_px, &mut next_mr);
+        std::mem::swap(&mut height_scalar, &mut next_h);
+        std::mem::swap(&mut disp_height_scalar, &mut next_dh);
+    }
+
+    // Derive crisp tangent-space OpenGL normal map & float32 displacement map in parallel
     let mut nrm_px = vec![0u8; total * 4];
     let mut h_f32 = vec![0.0f32; total * 4];
     let slope = 1.85 * (nf / 1024.0).clamp(0.85, 2.0);
-    for py in 0..n {
-        let ym = py.saturating_sub(1);
-        let yp = (py + 1).min(n - 1);
-        for px in 0..n {
-            let xm = px.saturating_sub(1);
-            let xp = (px + 1).min(n - 1);
-            let idx = (py * n + px) as usize;
-            let dx = (height_scalar[(py * n + xp) as usize] - height_scalar[(py * n + xm) as usize]) * slope;
-            let dy = (height_scalar[(yp * n + px) as usize] - height_scalar[(ym * n + px) as usize]) * slope;
-            let nrm = Vec3::new(-dx, -dy, 1.0).normalize();
-            let o = idx * 4;
-            nrm_px[o] = ((nrm.x * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
-            nrm_px[o + 1] = ((nrm.y * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
-            nrm_px[o + 2] = ((nrm.z * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
-            nrm_px[o + 3] = 255;
+    {
+        let h_ref = &height_scalar;
+        let dh_ref = &disp_height_scalar;
+        std::thread::scope(|scope| {
+            let n_chunks = nrm_px.chunks_mut(rows_per * nu * 4);
+            let f_chunks = h_f32.chunks_mut(rows_per * nu * 4);
+            for (ci, (nc, fc)) in n_chunks.zip(f_chunks).enumerate() {
+                let y_start = ci * rows_per;
+                scope.spawn(move || {
+                    let local_rows = nc.len() / (nu * 4);
+                    for dy in 0..local_rows {
+                        let py = (y_start + dy) as u32;
+                        let ym = py.saturating_sub(1);
+                        let yp = (py + 1).min(n - 1);
+                        let lrow = dy * nu;
+                        for px in 0..n {
+                            let xm = px.saturating_sub(1);
+                            let xp = (px + 1).min(n - 1);
+                            let gidx = (py * n + px) as usize;
+                            let dx = (h_ref[(py * n + xp) as usize] - h_ref[(py * n + xm) as usize]) * slope;
+                            let dy_v = (h_ref[(yp * n + px) as usize] - h_ref[(ym * n + px) as usize]) * slope;
+                            let nrm = Vec3::new(-dx, -dy_v, 1.0).normalize();
+                            let lo = (lrow + px as usize) * 4;
+                            nc[lo] = ((nrm.x * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            nc[lo + 1] = ((nrm.y * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            nc[lo + 2] = ((nrm.z * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+                            nc[lo + 3] = 255;
 
-            let dh = disp_height_scalar[idx];
-            h_f32[o] = dh;
-            h_f32[o + 1] = dh;
-            h_f32[o + 2] = dh;
-            h_f32[o + 3] = 1.0;
-        }
+                            let dh = dh_ref[gidx];
+                            fc[lo] = dh;
+                            fc[lo + 1] = dh;
+                            fc[lo + 2] = dh;
+                            fc[lo + 3] = 1.0;
+                        }
+                    }
+                });
+            }
+        });
     }
 
     Ok(FacialSkinMaps {
